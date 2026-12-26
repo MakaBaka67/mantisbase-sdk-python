@@ -1,0 +1,35 @@
+[project]
+name = "mantisbase-sdk"
+version = "0.5.0"
+description = "Official Python HTTP SDK for MantisBase"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.10"
+authors = [{ name = "Allan K. Koech" }]
+keywords = ["mantisbase", "sdk", "baas"]
+dependencies = []
+
+[project.urls]
+Homepage = "https://mantisbase.com"
+Repository = "https://github.com/koaleygroup/mantisbase-sdk-python"
+
+[dependency-groups]
+dev = ["pytest>=8.3.0", "ruff>=0.7.0"]
+
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mantisbase_sdk = ["py.typed"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["integration: live server tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
