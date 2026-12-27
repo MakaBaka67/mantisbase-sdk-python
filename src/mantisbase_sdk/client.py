@@ -124,6 +124,8 @@ class MantisBase:
         except URLError as err:
             raise ClientResponseError(str(err.reason), url=url, status=0, original_error=err) from err
 
+        if raw and not _is_text_body(raw_body, ctype):
+            return raw_body
         parsed = _parse_body(raw_body, ctype)
         if raw:
             return parsed
@@ -291,6 +293,21 @@ class MantisBase:
             return
         data = self.send("POST", self.refresh_path, skip_refresh=True)
         self.auth_store.save(data["token"], data.get("user") or self.auth_store.record)
+
+
+def _is_text_body(raw_body: bytes, ctype: str) -> bool:
+    c = (ctype or "").lower()
+    if "json" in c or c.startswith("text/") or "javascript" in c or "xml" in c or "html" in c:
+        return True
+    if "octet-stream" in c or c.startswith("image/") or c.startswith("audio/") or c.startswith("video/"):
+        return False
+    if not raw_body:
+        return True
+    try:
+        text = raw_body.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    return "\x00" not in text
 
 
 def _parse_body(raw_body: bytes, ctype: str) -> Any:

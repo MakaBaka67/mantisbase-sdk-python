@@ -20,6 +20,7 @@ class Handler(BaseHTTPRequestHandler):
     last_headers = {}
     last_path = ""
     last_method = ""
+    last_body = b""
     login_token = ""
 
     def log_message(self, *_args):
@@ -39,6 +40,18 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"status": "ok", "source": "script"})
         if self.path.startswith("/api/v1/entities/posts/missing"):
             return self._json(404, {"status": 404, "data": {}, "error": "missing"})
+        if self.path.startswith("/api/v1/files/posts/missing"):
+            return self._json(404, {"status": 404, "data": {}, "error": "missing"})
+        if self.path.startswith("/api/v1/files/posts/a.bin") or self.path.startswith("/api/v1/files/@scripts/note.bin"):
+            raw = b"\x00\x01png-bytes"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if self.path == "/api/v1/files" or self.path.startswith("/api/v1/files?"):
+            return self._json(200, {"status": 200, "data": {"files": []}, "error": ""})
         if self.path.startswith("/api/v1/auth/verify"):
             if self.headers.get("Authorization") != "Bearer tok":
                 return self._json(401, {"status": 401, "data": {}, "error": "unauthorized"})
@@ -66,7 +79,14 @@ class Handler(BaseHTTPRequestHandler):
         Handler.last_headers = dict(self.headers)
         Handler.last_path = self.path
         Handler.last_method = "POST"
-        body = json.loads(self._read() or b"{}")
+        raw = self._read()
+        Handler.last_body = raw
+        ctype = self.headers.get("Content-Type", "")
+        if "multipart/form-data" in ctype:
+            if self.path.startswith("/api/v1/files"):
+                return self._json(201, {"status": 201, "data": {"name": "note.bin"}, "error": ""})
+            return self._json(201, {"status": 201, "data": {"id": "1", "title": "t", "attachment": "a.bin"}, "error": ""})
+        body = json.loads(raw or b"{}")
         if self.path.endswith("/login"):
             if body.get("password") != "pw":
                 return self._json(401, {"status": 401, "data": {}, "error": "bad"})
@@ -79,10 +99,21 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(200, {"status": 200, "data": {}, "error": ""})
 
     def do_PATCH(self):
-        body = json.loads(self._read() or b"{}")
+        Handler.last_headers = dict(self.headers)
+        Handler.last_path = self.path
+        Handler.last_method = "PATCH"
+        raw = self._read()
+        Handler.last_body = raw
+        ctype = self.headers.get("Content-Type", "")
+        if "multipart/form-data" in ctype:
+            return self._json(200, {"status": 200, "data": {"id": "1", "title": "u", "attachment": "b.bin"}, "error": ""})
+        body = json.loads(raw or b"{}")
         return self._json(200, {"status": 200, "data": {"id": "1", **body}, "error": ""})
 
     def do_DELETE(self):
+        Handler.last_headers = dict(self.headers)
+        Handler.last_path = self.path
+        Handler.last_method = "DELETE"
         if "missing" in self.path:
             return self._json(404, {"status": 404, "data": {}, "error": "missing"})
         return self._json(200, {"status": 200, "data": {}, "error": ""})
@@ -161,6 +192,28 @@ class ClientTests(unittest.TestCase):
         html = mb.auth("users").confirm_verification_from_link("tok")
         self.assertIn("ok", html)
         self.assertIn("token=tok", Handler.last_path)
+
+    def test_file_helpers_and_multipart(self):
+        mb = self.client("tok")
+        self.assertEqual(mb.files.url("posts", "a.bin"), f"{self.base}/api/v1/files/posts/a.bin")
+        body = mb.files.get("posts", "a.bin")
+        self.assertEqual(body, b"\x00\x01png-bytes")
+        mb.files.patch_rules("posts", "a.bin", {"get": {"mode": "auth"}})
+        mb.files.list_custom()
+        mb.files.upload_custom("note.bin", b"\x00hi", "application/octet-stream")
+        self.assertIn(b"note.bin", Handler.last_body)
+        custom = mb.files.get_custom("note.bin")
+        self.assertEqual(custom, b"\x00\x01png-bytes")
+        mb.files.patch_custom("note.bin", {"get": {"mode": "public"}})
+        mb.files.delete_custom("note.bin")
+        created = mb.entity("posts").create({"title": "t"}, files={"attachment": ("a.bin", b"\x00\x01", "application/octet-stream")})
+        self.assertEqual(created["attachment"], "a.bin")
+        self.assertIn(b'filename="a.bin"', Handler.last_body)
+        updated = mb.entity("posts").update("1", {"title": "u"}, files={"attachment": ("b.bin", b"\x02", "application/octet-stream")})
+        self.assertEqual(updated["attachment"], "b.bin")
+        with self.assertRaises(ClientResponseError) as ctx:
+            mb.files.get("posts", "missing")
+        self.assertEqual(ctx.exception.status, 404)
 
     def test_auto_refresh_expiring_token(self):
         Handler.login_token = jwt_with_exp(int(time.time()) + 5)
