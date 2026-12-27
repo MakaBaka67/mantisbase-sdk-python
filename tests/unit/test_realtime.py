@@ -136,6 +136,78 @@ class RealtimeUnitTests(unittest.TestCase):
         self.assertEqual(data["client_id"], "rt_ws_1")
         client.close()
 
+    def test_client_websocket_helpers(self):
+        ready = Event()
+        port_box = {}
+        received = []
+
+        def serve():
+            srv = socket.socket()
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(1)
+            port_box["port"] = srv.getsockname()[1]
+            ready.set()
+            conn, _ = srv.accept()
+            req = _read_http(conn)
+            key = ""
+            for line in req.split("\r\n"):
+                if line.lower().startswith("sec-websocket-key:"):
+                    key = line.split(":", 1)[1].strip()
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {_ws_accept(key)}\r\n\r\n"
+                ).encode()
+            )
+            deadline = time.time() + 1.5
+            sent = False
+            conn.settimeout(0.2)
+            while time.time() < deadline:
+                try:
+                    msg = _recv_masked(conn)
+                except Exception:
+                    continue
+                received.append(msg)
+                if not sent and "subscribe" in msg:
+                    _send_text(conn, json.dumps({"type": "connected", "client_id": "rt_ws_1"}))
+                    sent = True
+            conn.close()
+            srv.close()
+
+        thread = Thread(target=serve, daemon=True)
+        thread.start()
+        self.assertTrue(ready.wait(2))
+        mb = MantisBase(f"http://127.0.0.1:{port_box['port']}", auth_store=AuthStore())
+        seen = []
+        mb.subscribe_ws("posts", lambda e: seen.append(e))
+        mb.realtime.subscribe_ws("ch:room", lambda e: seen.append(e))
+        deadline = time.time() + 2
+        while time.time() < deadline and not any(isinstance(e, dict) and e.get("client_id") == "rt_ws_1" for e in seen):
+            time.sleep(0.05)
+        self.assertTrue(any(isinstance(e, dict) and e.get("client_id") == "rt_ws_1" for e in seen))
+        mb.ws_auth("tok")
+        mb.ws_create_channel({"name": "room"})
+        mb.ws_publish("room", {"text": "hi"})
+        mb.ws_delete_channel("room")
+        mb.realtime.auth_ws("tok")
+        mb.realtime.create_channel_ws({"name": "room"})
+        mb.realtime.publish_ws("room", {"text": "hi"})
+        mb.realtime.delete_channel_ws("room")
+        mb.unsubscribe_ws("posts")
+        mb.entity("posts").unsubscribe_ws()
+        mb.realtime.unsubscribe_ws("ch:room")
+        mb.close_realtime()
+        thread.join(timeout=2)
+
+    def test_client_websocket_failure(self):
+        mb = MantisBase("http://127.0.0.1:1", auth_store=AuthStore())
+        with self.assertRaises(Exception):
+            mb.subscribe_ws("posts", lambda e: None)
+        mb.close_realtime()
+
     def test_live_sse_subscribe_receives_change(self):
         SseHandler.posted = []
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), SseHandler)
@@ -151,7 +223,12 @@ class RealtimeUnitTests(unittest.TestCase):
         self.assertTrue(any(isinstance(e, dict) and e.get("client_id") == "rt_sse_1" for e in seen))
         self.assertTrue(any(isinstance(e, dict) and e.get("action") == "insert" for e in seen))
         self.assertTrue(SseHandler.posted)
+        mb.realtime.unsubscribe("posts")
+        mb.unsubscribe("posts")
         mb.close_realtime()
+        oneshot = []
+        mb.realtime.subscribe_sse("posts", lambda event, data: oneshot.append(event), timeout=1)
+        self.assertIn("connected", oneshot)
         httpd.shutdown()
         httpd.server_close()
 
