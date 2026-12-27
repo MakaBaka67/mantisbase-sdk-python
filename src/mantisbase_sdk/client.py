@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import json
+import threading
+import time
 import uuid
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urljoin
+from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from .auth_store import AuthStore, token_expires_soon
 from .errors import ClientResponseError
+from .sse import take_sse_frames
+from .ws import RealtimeWs, ws_url
 
 
 def _encode_multipart(fields: dict[str, Any], files: dict[str, tuple[str, bytes, str]]) -> tuple[bytes, str]:
@@ -37,6 +41,13 @@ class MantisBase:
         self.auth_store = auth_store or AuthStore()
         self.timeout = timeout
         self.refresh_path: str | None = None
+        self._sse_handlers: dict[str, list[Callable[[Any], None]]] = {}
+        self._sse_thread: threading.Thread | None = None
+        self._sse_stop = threading.Event()
+        self._sse_connected = threading.Event()
+        self._sse_client_id = ""
+        self._sse_resp = None
+        self._ws: RealtimeWs | None = None
         self.admins = AdminService(self)
         self.schemas = SchemaService(self)
         self.files = FileService(self)
@@ -122,6 +133,146 @@ class MantisBase:
 
     def file_url(self, entity: str, filename: str) -> str:
         return self.api_url(f"/files/{entity}/{filename}")
+
+    def subscribe(self, topic: str, cb: Callable[[Any], None]) -> Callable[[], None]:
+        self._sse_handlers.setdefault(topic, []).append(cb)
+        self._ensure_sse()
+        self._sync_sse_topics()
+        return lambda: self.unsubscribe(topic, cb)
+
+    def unsubscribe(self, topic: str | None = None, cb: Callable[[Any], None] | None = None) -> None:
+        if not topic:
+            self._sse_handlers.clear()
+        elif cb and topic in self._sse_handlers:
+            self._sse_handlers[topic] = [h for h in self._sse_handlers[topic] if h is not cb]
+        else:
+            self._sse_handlers.pop(topic, None)
+        self._sync_sse_topics()
+
+    def _ensure_sse(self) -> None:
+        if self._sse_thread and self._sse_thread.is_alive():
+            return
+        self._sse_stop.clear()
+        self._sse_connected.clear()
+        self._sse_client_id = ""
+        self._sse_thread = threading.Thread(target=self._sse_loop, daemon=True)
+        self._sse_thread.start()
+        self._sse_connected.wait(timeout=self.timeout)
+
+    def _sse_loop(self) -> None:
+        topics = [t for t in self._sse_handlers if t != "*"]
+        query: dict[str, str] = {}
+        if topics:
+            query["topics"] = ",".join(topics)
+        if self.auth_store.token:
+            query["token"] = self.auth_store.token
+        url = self.api_url("/realtime")
+        if query:
+            url = f"{url}?{urlencode(query)}"
+        headers = {}
+        if self.auth_store.token:
+            headers["Authorization"] = f"Bearer {self.auth_store.token}"
+        req = Request(url, headers=headers)
+        try:
+            resp = urlopen(req, timeout=None)
+        except Exception as err:
+            self._on_sse("error", {"message": str(err)})
+            self._sse_connected.set()
+            return
+        self._sse_resp = resp
+        buf = ""
+        try:
+            while not self._sse_stop.is_set():
+                line = resp.readline()
+                if not line:
+                    break
+                buf += line.decode("utf-8", errors="replace")
+                frames, buf = take_sse_frames(buf)
+                for event, data in frames:
+                    self._on_sse(event, data)
+        except Exception:
+            pass
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+            self._sse_resp = None
+
+    def _on_sse(self, event: str, data: Any) -> None:
+        payload = data if isinstance(data, dict) else {"data": data}
+        if isinstance(payload, dict) and "event" not in payload:
+            payload = {**payload, "event": event} if isinstance(data, dict) else payload
+        rec = data if isinstance(data, dict) else {}
+        if event == "connected":
+            self._sse_client_id = str(rec.get("client_id") or "")
+            self._sse_connected.set()
+            self._sync_sse_topics()
+        self._dispatch("*", data)
+        for topic in list(self._sse_handlers):
+            self._dispatch(topic, data)
+        if rec.get("entity"):
+            self._dispatch(str(rec["entity"]), data)
+        if rec.get("topic"):
+            self._dispatch(str(rec["topic"]), data)
+
+    def _sync_sse_topics(self) -> None:
+        if not self._sse_client_id:
+            return
+        topics = [t for t in self._sse_handlers if t != "*"]
+        body: dict[str, Any] = {"client_id": self._sse_client_id, "topics": topics}
+        if self.auth_store.token:
+            body["token"] = self.auth_store.token
+        try:
+            self.send("POST", "/realtime", body=body)
+        except ClientResponseError:
+            pass
+
+    def _dispatch(self, topic: str, data: Any) -> None:
+        for cb in list(self._sse_handlers.get(topic) or []):
+            cb(data)
+
+    def subscribe_ws(self, topic: str, cb: Callable[[Any], None]) -> Callable[[], None]:
+        return self._ensure_ws().subscribe(topic, cb)
+
+    def unsubscribe_ws(self, topic: str | None = None, cb: Callable[[Any], None] | None = None) -> None:
+        if self._ws:
+            self._ws.unsubscribe(topic, cb)
+
+    def ws_auth(self, token: str) -> None:
+        self._ensure_ws().auth(token)
+
+    def ws_create_channel(self, body: dict[str, Any]) -> None:
+        self._ensure_ws().create_channel(body)
+
+    def ws_publish(self, name: str, data: Any) -> None:
+        self._ensure_ws().publish(name, data)
+
+    def ws_delete_channel(self, name: str) -> None:
+        self._ensure_ws().delete_channel(name)
+
+    def close_realtime(self) -> None:
+        self._sse_stop.set()
+        if self._sse_resp is not None:
+            try:
+                self._sse_resp.close()
+            except Exception:
+                pass
+        if self._sse_thread:
+            self._sse_thread.join(timeout=1)
+        self._sse_thread = None
+        self._sse_client_id = ""
+        self._sse_handlers.clear()
+        if self._ws:
+            self._ws.close()
+            self._ws = None
+        time.sleep(0.2)
+
+    def _ensure_ws(self) -> RealtimeWs:
+        if self._ws:
+            return self._ws
+        self._ws = RealtimeWs(ws_url(self.base_url, self.auth_store.token or None), self.auth_store.token or None, self.timeout)
+        return self._ws
 
     def remember_auth(self, kind: str, entity: str | None = None) -> None:
         if kind == "admin":
@@ -353,6 +504,20 @@ class EntityService:
     def batch_delete(self, ids: list[Any]):
         return self.client.send("DELETE", f"/batch/entities/{self.name}", body=ids)
 
+    def subscribe(self, topic: str, cb: Callable[[Any], None]):
+        t = self.name if topic == "*" else (topic if ":" in topic or topic.startswith("ch:") else f"{self.name}:{topic}")
+        return self.client.subscribe(self.name if topic == "*" else t, cb)
+
+    def unsubscribe(self):
+        self.client.unsubscribe(self.name)
+
+    def subscribe_ws(self, topic: str, cb: Callable[[Any], None]):
+        t = self.name if topic == "*" else (topic if ":" in topic or topic.startswith("ch:") else f"{self.name}:{topic}")
+        return self.client.subscribe_ws(self.name if topic == "*" else t, cb)
+
+    def unsubscribe_ws(self):
+        self.client.unsubscribe_ws(self.name)
+
 
 class SchemaService:
     def __init__(self, client: MantisBase):
@@ -409,35 +574,60 @@ class RealtimeService:
 
     def subscribe_sse(self, topics: str, on_event: Callable[[str, Any], None], timeout: float = 5) -> None:
         url = self.client.api_url("/realtime")
+        query: dict[str, str] = {}
         if topics:
-            url = f"{url}?topics={topics}"
+            query["topics"] = topics
+        if self.client.auth_store.token:
+            query["token"] = self.client.auth_store.token
+        if query:
+            url = f"{url}?{urlencode(query)}"
         headers = {}
         if self.client.auth_store.token:
             headers["Authorization"] = f"Bearer {self.client.auth_store.token}"
         req = Request(url, headers=headers)
+        deadline = time.time() + timeout
         with urlopen(req, timeout=timeout) as resp:
-            event = "message"
-            data_lines: list[str] = []
-            while True:
-                line = resp.readline()
+            buf = ""
+            while time.time() < deadline:
+                remaining = max(0.1, deadline - time.time())
+                try:
+                    resp.fp.raw._sock.settimeout(remaining)  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+                try:
+                    line = resp.readline()
+                except Exception:
+                    break
                 if not line:
                     break
-                text = line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if text.startswith("event:"):
-                    event = text.split(":", 1)[1].strip()
-                elif text.startswith("data:"):
-                    data_lines.append(text.split(":", 1)[1].strip())
-                elif text == "":
-                    payload = "\n".join(data_lines)
-                    try:
-                        parsed = json.loads(payload) if payload else None
-                    except json.JSONDecodeError:
-                        parsed = payload
+                buf += line.decode("utf-8", errors="replace")
+                frames, buf = take_sse_frames(buf)
+                for event, parsed in frames:
                     on_event(event, parsed)
-                    if event == "connected":
-                        return
-                    event = "message"
-                    data_lines = []
+
+    def subscribe(self, topic: str, cb: Callable[[Any], None]):
+        return self.client.subscribe(topic, cb)
+
+    def unsubscribe(self, topic: str | None = None):
+        self.client.unsubscribe(topic)
+
+    def subscribe_ws(self, topic: str, cb: Callable[[Any], None]):
+        return self.client.subscribe_ws(topic, cb)
+
+    def unsubscribe_ws(self, topic: str | None = None):
+        self.client.unsubscribe_ws(topic)
+
+    def auth_ws(self, token: str):
+        self.client.ws_auth(token)
+
+    def create_channel_ws(self, body: dict[str, Any]):
+        self.client.ws_create_channel(body)
+
+    def publish_ws(self, name: str, data: Any):
+        self.client.ws_publish(name, data)
+
+    def delete_channel_ws(self, name: str):
+        self.client.ws_delete_channel(name)
 
     def create_channel(self, body: dict[str, Any]):
         return self.client.send("POST", "/realtime/channels", body=body)
