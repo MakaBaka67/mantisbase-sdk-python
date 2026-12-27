@@ -52,6 +52,7 @@ class MantisBase:
         self.schemas = SchemaService(self)
         self.files = FileService(self)
         self.sys = SysService(self)
+        self.settings = SettingsService(self)
         self.realtime = RealtimeService(self)
 
     def api_url(self, path: str) -> str:
@@ -656,6 +657,27 @@ class RealtimeService:
         return self.client.send("DELETE", f"/realtime/channels/{name}")
 
 
+class SettingsService:
+    def __init__(self, client: MantisBase):
+        self.client = client
+
+    def get(self):
+        return self.client.send("GET", "/sys/settings/config")
+
+    def update(self, patch: dict[str, Any]):
+        return self.client.send("PATCH", "/sys/settings/config", body=patch)
+
+    def get_value(self, key: str):
+        cfg = self.get()
+        return cfg.get(key) if isinstance(cfg, dict) else None
+
+    def set_value(self, key: str, value: Any):
+        return self.update({key: value})
+
+    def smtp_test(self, email: str):
+        return self.client.send("POST", "/sys/settings/smtp/test", body={"email": email})
+
+
 class SysService:
     def __init__(self, client: MantisBase):
         self.client = client
@@ -673,12 +695,15 @@ class SysService:
         return self.client.send("GET", "/sys/logs", query=query)
 
     def settings(self):
-        return self.client.send("GET", "/sys/settings/config")
+        return self.client.settings.get()
 
     def patch_settings(self, body: dict[str, Any]):
-        return self.client.send("PATCH", "/sys/settings/config", body=body)
+        return self.client.settings.update(body)
 
     def smtp_test(self, body: dict[str, Any] | None = None):
+        email = (body or {}).get("email") if isinstance(body, dict) else None
+        if email:
+            return self.client.settings.smtp_test(str(email))
         return self.client.send("POST", "/sys/settings/smtp/test", body=body or {})
 
     def check_update(self):

@@ -64,6 +64,15 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(html)
             return
+        if self.path.startswith("/api/v1/sys/settings/config"):
+            auth = self.headers.get("Authorization") or ""
+            if not auth:
+                return self._json(401, {"status": 401, "data": {}, "error": "unauthorized"})
+            if auth == "Bearer user":
+                return self._json(403, {"status": 403, "data": {}, "error": "forbidden"})
+            if self.headers.get("X-Lock") == "1":
+                return self._json(503, {"status": 503, "data": {}, "error": "locked"})
+            return self._json(200, {"status": 200, "data": {"orgName": "Old", "smtp": {"password": "********"}}, "error": ""})
         if self.path.startswith("/api/v1/entities/posts"):
             return self._json(
                 200,
@@ -96,6 +105,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, {"status": 200, "data": {"token": "fresh", "user": {"id": "1"}}, "error": ""})
         if "/entities/posts" in self.path:
             return self._json(201, {"status": 201, "data": {"id": "1", **body}, "error": ""})
+        if self.path.startswith("/api/v1/sys/settings/smtp/test"):
+            return self._json(200, {"status": 200, "data": {"ok": True}, "error": ""})
         return self._json(200, {"status": 200, "data": {}, "error": ""})
 
     def do_PATCH(self):
@@ -108,6 +119,15 @@ class Handler(BaseHTTPRequestHandler):
         if "multipart/form-data" in ctype:
             return self._json(200, {"status": 200, "data": {"id": "1", "title": "u", "attachment": "b.bin"}, "error": ""})
         body = json.loads(raw or b"{}")
+        if self.path.startswith("/api/v1/sys/settings/config"):
+            auth = self.headers.get("Authorization") or ""
+            if not auth:
+                return self._json(401, {"status": 401, "data": {}, "error": "unauthorized"})
+            if auth == "Bearer user":
+                return self._json(403, {"status": 403, "data": {}, "error": "forbidden"})
+            if self.headers.get("X-Lock") == "1" or body.get("_lock"):
+                return self._json(503, {"status": 503, "data": {}, "error": "locked"})
+            return self._json(200, {"status": 200, "data": {"orgName": body.get("orgName", "Old"), **body}, "error": ""})
         return self._json(200, {"status": 200, "data": {"id": "1", **body}, "error": ""})
 
     def do_DELETE(self):
@@ -192,6 +212,31 @@ class ClientTests(unittest.TestCase):
         html = mb.auth("users").confirm_verification_from_link("tok")
         self.assertIn("ok", html)
         self.assertIn("token=tok", Handler.last_path)
+
+    def test_settings_get_patch_and_keys(self):
+        mb = self.client("tok")
+        cfg = mb.settings.get()
+        self.assertEqual(cfg["orgName"], "Old")
+        self.assertEqual(cfg["smtp"]["password"], "********")
+        self.assertEqual(mb.settings.get_value("orgName"), "Old")
+        updated = mb.settings.set_value("orgName", "Acme")
+        self.assertEqual(updated["orgName"], "Acme")
+        mb.settings.update({"orgName": "Acme"})
+        mb.settings.smtp_test("you@example.com")
+        self.assertEqual(mb.sys.settings()["orgName"], "Old")
+        mb.sys.patch_settings({"orgName": "Acme"})
+
+    def test_settings_auth_failures(self):
+        with self.assertRaises(ClientResponseError) as ctx:
+            self.client().settings.get()
+        self.assertEqual(ctx.exception.status, 401)
+        with self.assertRaises(ClientResponseError) as ctx:
+            self.client("user").settings.get()
+        self.assertEqual(ctx.exception.status, 403)
+        mb = self.client("tok")
+        with self.assertRaises(ClientResponseError) as ctx:
+            mb.send("PATCH", "/sys/settings/config", body={"_lock": True})
+        self.assertEqual(ctx.exception.status, 503)
 
     def test_file_helpers_and_multipart(self):
         mb = self.client("tok")
