@@ -1,14 +1,26 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
+import base64
 import json
+import time
 import unittest
 
-from mantisbase_sdk import AuthStore, ClientResponseError, MantisBase
+from mantisbase_sdk import AuthStore, ClientResponseError, MantisBase, token_expires_soon
+
+
+def jwt_with_exp(exp: int) -> str:
+    def b64(obj):
+        raw = json.dumps(obj, separators=(",", ":")).encode()
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+    return f"{b64({'alg': 'none'})}.{b64({'exp': exp})}.sig"
 
 
 class Handler(BaseHTTPRequestHandler):
     last_headers = {}
     last_path = ""
+    last_method = ""
+    login_token = ""
 
     def log_message(self, *_args):
         return
@@ -20,6 +32,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         Handler.last_headers = dict(self.headers)
         Handler.last_path = self.path
+        Handler.last_method = "GET"
         if self.path.startswith("/api/v1/health"):
             return self._json(200, {"status": "OK"})
         if self.path.startswith("/api/v1/custom/health"):
@@ -30,6 +43,14 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get("Authorization") != "Bearer tok":
                 return self._json(401, {"status": 401, "data": {}, "error": "unauthorized"})
             return self._json(200, {"status": 200, "data": {"status": "OK"}, "error": ""})
+        if self.path.startswith("/api/v1/auth/users/verify-email?"):
+            html = b"<html>ok</html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.send_header("Content-Length", str(len(html)))
+            self.end_headers()
+            self.wfile.write(html)
+            return
         if self.path.startswith("/api/v1/entities/posts"):
             return self._json(
                 200,
@@ -42,11 +63,17 @@ class Handler(BaseHTTPRequestHandler):
         return self._json(404, {"status": 404, "data": {}, "error": "no"})
 
     def do_POST(self):
+        Handler.last_headers = dict(self.headers)
+        Handler.last_path = self.path
+        Handler.last_method = "POST"
         body = json.loads(self._read() or b"{}")
         if self.path.endswith("/login"):
             if body.get("password") != "pw":
                 return self._json(401, {"status": 401, "data": {}, "error": "bad"})
-            return self._json(200, {"status": 200, "data": {"token": "tok", "user": {"id": "1"}}, "error": ""})
+            token = Handler.login_token or "tok"
+            return self._json(200, {"status": 200, "data": {"token": token, "user": {"id": "1"}}, "error": ""})
+        if self.path.endswith("/refresh"):
+            return self._json(200, {"status": 200, "data": {"token": "fresh", "user": {"id": "1"}}, "error": ""})
         if "/entities/posts" in self.path:
             return self._json(201, {"status": 201, "data": {"id": "1", **body}, "error": ""})
         return self._json(200, {"status": 200, "data": {}, "error": ""})
@@ -125,6 +152,27 @@ class ClientTests(unittest.TestCase):
         with self.assertRaises(ClientResponseError):
             self.client().auth().verify()
         self.client("tok").auth().verify()
+
+    def test_auth_url_helpers_and_get_confirm(self):
+        mb = self.client()
+        oauth = mb.auth("users").oauth_authorize_url("google", "https://app.example/cb")
+        self.assertIn("redirect_uri=", oauth)
+        self.assertIn("password-reset?token=tok", mb.auth("users").password_reset_url("tok"))
+        html = mb.auth("users").confirm_verification_from_link("tok")
+        self.assertIn("ok", html)
+        self.assertIn("token=tok", Handler.last_path)
+
+    def test_auto_refresh_expiring_token(self):
+        Handler.login_token = jwt_with_exp(int(time.time()) + 5)
+        try:
+            self.assertTrue(token_expires_soon(Handler.login_token))
+            mb = self.client()
+            mb.auth("users").login("a@b.c", "pw")
+            mb.entity("posts").get_list(limit=10)
+            self.assertEqual(mb.auth_store.token, "fresh")
+            self.assertEqual(Handler.last_headers.get("Authorization"), "Bearer fresh")
+        finally:
+            Handler.login_token = ""
 
 
 if __name__ == "__main__":

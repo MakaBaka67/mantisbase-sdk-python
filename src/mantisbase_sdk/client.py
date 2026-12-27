@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode, urljoin
 from urllib.request import Request, urlopen
 
-from .auth_store import AuthStore
+from .auth_store import AuthStore, token_expires_soon
 from .errors import ClientResponseError
 
 
@@ -36,6 +36,7 @@ class MantisBase:
         self.base_url = base_url.rstrip("/")
         self.auth_store = auth_store or AuthStore()
         self.timeout = timeout
+        self.refresh_path: str | None = None
         self.admins = AdminService(self)
         self.schemas = SchemaService(self)
         self.files = FileService(self)
@@ -73,7 +74,10 @@ class MantisBase:
         raw: bool = False,
         files: dict[str, tuple[str, bytes, str]] | None = None,
         form: dict[str, Any] | None = None,
+        skip_refresh: bool = False,
     ) -> Any:
+        if not skip_refresh:
+            self._maybe_refresh(path)
         url = self.api_url(path)
         if query:
             q = {k: v for k, v in query.items() if v is not None}
@@ -119,6 +123,24 @@ class MantisBase:
     def file_url(self, entity: str, filename: str) -> str:
         return self.api_url(f"/files/{entity}/{filename}")
 
+    def remember_auth(self, kind: str, entity: str | None = None) -> None:
+        if kind == "admin":
+            self.refresh_path = "/sys/admins/refresh"
+        elif entity:
+            self.refresh_path = f"/auth/{entity}/refresh"
+        else:
+            self.refresh_path = None
+
+    def _maybe_refresh(self, path: str) -> None:
+        if not self.auth_store.token or not self.refresh_path:
+            return
+        if "/refresh" in path or "/login" in path or "/logout" in path:
+            return
+        if not token_expires_soon(self.auth_store.token):
+            return
+        data = self.send("POST", self.refresh_path, skip_refresh=True)
+        self.auth_store.save(data["token"], data.get("user") or self.auth_store.record)
+
 
 def _parse_body(raw_body: bytes, ctype: str) -> Any:
     if not raw_body:
@@ -157,6 +179,7 @@ class AuthService:
     def login(self, identity: str, password: str):
         data = self.client.send("POST", f"/auth/{self._entity()}/login", body={"identity": identity, "password": password})
         self.client.auth_store.save(data["token"], data.get("user"))
+        self.client.remember_auth("user", self._entity())
         return data
 
     def auth_with_password(self, identity: str, password: str):
@@ -168,6 +191,7 @@ class AuthService:
     def login_with_otp(self, email: str, otp: str):
         data = self.client.send("POST", f"/auth/{self._entity()}/otp/login", body={"email": email, "otp": otp})
         self.client.auth_store.save(data["token"], data.get("user"))
+        self.client.remember_auth("user", self._entity())
         return data
 
     def request_verification(self, email: str):
@@ -175,6 +199,11 @@ class AuthService:
 
     def confirm_verification(self, token: str):
         return self.client.send("POST", f"/auth/{self._entity()}/verify-email", body={"token": token})
+
+    def confirm_verification_from_link(self, token: str):
+        return self.client.send(
+            "GET", f"/auth/{self._entity()}/verify-email", query={"token": token}, raw=True
+        )
 
     def request_password_reset(self, email: str):
         return self.client.send("POST", f"/auth/{self._entity()}/password-reset/request", body={"email": email})
@@ -184,16 +213,22 @@ class AuthService:
             "POST", f"/auth/{self._entity()}/password-reset", body={"token": token, "password": password}
         )
 
+    def password_reset_url(self, token: str) -> str:
+        url = self.client.api_url(f"/auth/{self._entity()}/password-reset")
+        return f"{url}?{urlencode({'token': token})}"
+
     def refresh(self):
-        data = self.client.send("POST", f"/auth/{self._entity()}/refresh")
+        data = self.client.send("POST", f"/auth/{self._entity()}/refresh", skip_refresh=True)
         self.client.auth_store.save(data["token"], data.get("user") or self.client.auth_store.record)
+        self.client.remember_auth("user", self._entity())
         return data
 
     def logout(self):
         try:
-            return self.client.send("POST", f"/auth/{self._entity()}/logout")
+            return self.client.send("POST", f"/auth/{self._entity()}/logout", skip_refresh=True)
         finally:
             self.client.auth_store.clear()
+            self.client.remember_auth("user")
 
     def list_api_keys(self):
         return self.client.send("GET", f"/auth/{self._entity()}/api-keys")
@@ -204,8 +239,11 @@ class AuthService:
     def delete_api_key(self, id: str):
         return self.client.send("DELETE", f"/auth/{self._entity()}/api-keys/{id}")
 
-    def oauth_authorize_url(self, provider: str) -> str:
-        return self.client.api_url(f"/auth/{self._entity()}/oauth/authorize/{provider}")
+    def oauth_authorize_url(self, provider: str, redirect_uri: str | None = None) -> str:
+        url = self.client.api_url(f"/auth/{self._entity()}/oauth/authorize/{provider}")
+        if redirect_uri:
+            return f"{url}?{urlencode({'redirect_uri': redirect_uri})}"
+        return url
 
     def oauth_providers(self):
         return self.client.send("GET", f"/auth/{self._entity()}/oauth/providers")
@@ -227,21 +265,24 @@ class AdminService:
     def login(self, identity: str, password: str):
         data = self.client.send("POST", "/sys/admins/login", body={"identity": identity, "password": password})
         self.client.auth_store.save(data["token"], data.get("user"))
+        self.client.remember_auth("admin")
         return data
 
     def auth_with_password(self, identity: str, password: str):
         return self.login(identity, password)
 
     def refresh(self):
-        data = self.client.send("POST", "/sys/admins/refresh")
+        data = self.client.send("POST", "/sys/admins/refresh", skip_refresh=True)
         self.client.auth_store.save(data["token"], data.get("user") or self.client.auth_store.record)
+        self.client.remember_auth("admin")
         return data
 
     def logout(self):
         try:
-            return self.client.send("POST", "/sys/admins/logout")
+            return self.client.send("POST", "/sys/admins/logout", skip_refresh=True)
         finally:
             self.client.auth_store.clear()
+            self.client.remember_auth("admin")
 
     def setup(self, body: dict[str, Any]):
         return self.client.send("POST", "/sys/admins/setup", body=body)

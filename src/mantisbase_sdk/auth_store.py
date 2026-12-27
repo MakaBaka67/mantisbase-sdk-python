@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import base64
 import json
+import time
 from pathlib import Path
 from typing import Any, Callable
 
@@ -56,3 +58,23 @@ class FileAuthStore(AuthStore):
             super().save(data.get("token") or "", data.get("record"))
         except (OSError, json.JSONDecodeError):
             pass
+
+
+def decode_jwt(token: str) -> dict[str, Any] | None:
+    parts = token.split(".")
+    if len(parts) < 2:
+        return None
+    try:
+        padded = parts[1] + "=" * (-len(parts[1]) % 4)
+        raw = base64.urlsafe_b64decode(padded.encode())
+        data = json.loads(raw.decode())
+        return data if isinstance(data, dict) else None
+    except (ValueError, json.JSONDecodeError, OSError):
+        return None
+
+
+def token_expires_soon(token: str, skew_sec: float = 30) -> bool:
+    payload = decode_jwt(token)
+    if not payload or not isinstance(payload.get("exp"), (int, float)):
+        return False
+    return float(payload["exp"]) - time.time() < skew_sec
