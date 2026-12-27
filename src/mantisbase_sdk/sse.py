@@ -28,7 +28,7 @@ def parse_sse_chunk(chunk: str) -> tuple[str, Any] | None:
 
 def take_sse_frames(buffer: str) -> tuple[list[tuple[str, Any]], str]:
     frames: list[tuple[str, Any]] = []
-    rest = buffer
+    rest = buffer.replace("\r\n", "\n")
     while True:
         idx = rest.find("\n\n")
         if idx < 0:

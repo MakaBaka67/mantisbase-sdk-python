@@ -1,7 +1,8 @@
 import os
+import time
 import unittest
 
-from mantisbase_sdk import AuthStore, MantisBase
+from mantisbase_sdk import AuthStore, ClientResponseError, MantisBase
 
 from .harness import start_harness
 
@@ -10,37 +11,232 @@ def _live_enabled() -> bool:
     return bool(os.environ.get("MB_TEST_BIN") or os.environ.get("MB_INTEGRATION") == "1")
 
 
+PUBLIC_RULES = {
+    "list": {"mode": "public", "expr": ""},
+    "get": {"mode": "public", "expr": ""},
+    "add": {"mode": "auth", "expr": ""},
+    "update": {"mode": "auth", "expr": ""},
+    "delete": {"mode": "auth", "expr": ""},
+}
+
+
 @unittest.skipUnless(_live_enabled(), "set MB_TEST_BIN or MB_INTEGRATION=1")
 class LiveTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.harness = start_harness()
         cls.base = cls.harness.base_url
+        cls.mb = MantisBase(cls.base, auth_store=AuthStore())
+        cls.mb.admins.auth_with_password(cls.harness.admin_email, cls.harness.admin_password)
 
     @classmethod
     def tearDownClass(cls):
+        cls.mb.close_realtime()
         cls.harness.stop()
 
-    def test_health_crud_scripts(self):
-        mb = MantisBase(self.base, auth_store=AuthStore())
-        self.assertEqual(mb.health()["status"], "OK")
-        mb.admins.auth_with_password(self.harness.admin_email, self.harness.admin_password)
-        mb.schemas.create({
-            "name": "posts",
-            "type": "base",
-            "fields": [{"name": "title", "type": "string", "required": True}],
-            "rules": {
-                "list": {"mode": "public", "expr": ""},
-                "get": {"mode": "public", "expr": ""},
-                "add": {"mode": "auth", "expr": ""},
-                "update": {"mode": "auth", "expr": ""},
-                "delete": {"mode": "auth", "expr": ""},
-            },
-        })
-        rec = mb.entity("posts").create({"title": "Hi"})
-        self.assertTrue(rec.get("id"))
-        script = mb.send("GET", "/api/v1/custom/health", raw=True)
-        self.assertEqual(script["source"], "script")
+    def _ensure_posts(self):
+        try:
+            self.mb.schemas.get("posts")
+        except ClientResponseError:
+            self.mb.schemas.create({
+                "name": "posts",
+                "type": "base",
+                "fields": [
+                    {"name": "title", "type": "string", "required": True},
+                    {"name": "status", "type": "string"},
+                ],
+                "rules": PUBLIC_RULES,
+            })
+
+    def test_health(self):
+        self.assertEqual(self.mb.health()["status"], "OK")
+
+    def test_admin_login_schema_crud_query(self):
+        self._ensure_posts()
+        created = self.mb.entity("posts").create({"title": "Hello", "status": "published"})
+        self.assertTrue(created.get("id"))
+        got = self.mb.entity("posts").get_one(str(created["id"]))
+        self.assertEqual(got["title"], "Hello")
+        page = self.mb.entity("posts").get_list(limit=10, filter={"status": "published"}, sort="title")
+        self.assertGreaterEqual(len(page.get("items") or []), 1)
+        self.mb.entity("posts").update(str(created["id"]), {"title": "Updated"})
+        listed = self.mb.entity("posts").get_full_list(limit=50)
+        self.assertTrue(any(item.get("id") == created["id"] for item in listed))
+
+    def test_auth_entity_lifecycle(self):
+        try:
+            self.mb.schemas.get("users")
+        except ClientResponseError:
+            users_schema = {
+                "name": "users",
+                "type": "auth",
+                "fields": [
+                    {"name": "email", "type": "string", "required": True, "unique": True},
+                    {"name": "password", "type": "password", "required": True},
+                    {"name": "name", "type": "string"},
+                ],
+                "rules": {
+                    "list": {"mode": "auth", "expr": ""},
+                    "get": {"mode": "auth", "expr": ""},
+                    "add": {"mode": "public", "expr": ""},
+                    "update": {"mode": "auth", "expr": ""},
+                    "delete": {"mode": "", "expr": ""},
+                },
+            }
+            try:
+                self.mb.schemas.create(users_schema)
+            except ClientResponseError:
+                users_schema["fields"][1]["type"] = "string"
+                self.mb.schemas.create(users_schema)
+            self.mb.entity("users").create({"email": "user@example.com", "password": "user-pass-1", "name": "User"})
+        guest = MantisBase(self.base, auth_store=AuthStore())
+        guest.auth("users").login("user@example.com", "user-pass-1")
+        guest.auth("users").refresh()
+        guest.auth("users").logout()
+        self.assertEqual(guest.auth_store.token, "")
+        anon = MantisBase(self.base, auth_store=AuthStore())
+        with self.assertRaises(ClientResponseError):
+            anon.schemas.list()
+
+    def test_scripting_routes_middleware_hooks(self):
+        self._ensure_posts()
+        health = self.mb.send("GET", "/api/v1/custom/health", raw=True)
+        self.assertEqual(health["source"], "script")
+        ping = self.mb.send("GET", "/api/v1/custom/ping", raw=True)
+        self.assertEqual(ping["method"], "get")
+        echo = self.mb.send("POST", "/api/v1/custom/echo", body={"hello": "world"}, raw=True)
+        self.assertEqual(echo["method"], "POST")
+        guest = MantisBase(self.base, auth_store=AuthStore())
+        with self.assertRaises(ClientResponseError):
+            guest.send("GET", "/api/v1/custom/protected", raw=True)
+        prot = self.mb.send("GET", "/api/v1/custom/protected", raw=True)
+        self.assertTrue(prot["protected"])
+        self.mb.entity("posts").create({"title": "hooked", "status": "draft"})
+        hook = self.mb.send("GET", "/api/v1/custom/last-hook", raw=True)
+        self.assertEqual(hook["hook"]["action"], "create")
+
+    def test_batch_and_sse_connected(self):
+        self._ensure_posts()
+        try:
+            batch = self.mb.entity("posts").batch_create([
+                {"title": "b1", "status": "published"},
+                {"title": "b2", "status": "published"},
+            ])
+            self.assertTrue(batch)
+        except ClientResponseError as err:
+            if err.status != 404:
+                raise
+            self.skipTest("batch routes are not available on this server")
+        seen = []
+        self.mb.entity("posts").subscribe("*", lambda e: seen.append(e))
+        deadline = time.time() + 5
+        while time.time() < deadline and not seen:
+            time.sleep(0.05)
+        self.assertTrue(seen)
+        self.mb.close_realtime()
+
+    def test_file_upload_and_download(self):
+        try:
+            self.mb.schemas.get("docs")
+        except ClientResponseError:
+            self.mb.schemas.create({
+                "name": "docs",
+                "type": "base",
+                "fields": [
+                    {"name": "title", "type": "string", "required": True},
+                    {"name": "attachment", "type": "file"},
+                ],
+                "rules": PUBLIC_RULES,
+            })
+        try:
+            created = self.mb.entity("docs").create(
+                {"title": "Spec"},
+                files={"attachment": ("note.txt", b"hello-file", "text/plain")},
+            )
+        except ClientResponseError as err:
+            if err.status in {400, 404, 415}:
+                self.skipTest(f"multipart file create is not available: {err}")
+            raise
+        filename = str(created.get("attachment") or "")
+        self.assertTrue(filename)
+        body = self.mb.files.get("docs", filename)
+        if isinstance(body, bytes):
+            self.assertIn(b"hello-file", body)
+        else:
+            self.assertIn("hello-file", str(body))
+
+    def test_sse_insert_and_update(self):
+        self._ensure_posts()
+        events = []
+        self.mb.entity("posts").subscribe("*", lambda e: events.append(e))
+        time.sleep(0.3)
+        created = self.mb.entity("posts").create({"title": "sse-live", "status": "draft"})
+        self.mb.entity("posts").update(str(created["id"]), {"title": "sse-live-2"})
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(isinstance(e, dict) and e.get("action") in {"insert", "update"} for e in events):
+            time.sleep(0.1)
+        self.assertTrue(any(isinstance(e, dict) and e.get("action") in {"insert", "update"} for e in events))
+        self.mb.close_realtime()
+
+    def test_websocket_subscribe_and_change(self):
+        self._ensure_posts()
+        events = []
+        self.mb.entity("posts").subscribe_ws("*", lambda e: events.append(e))
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(isinstance(e, dict) and e.get("type") in {"connected", "subscribed"} for e in events):
+            time.sleep(0.05)
+        self.assertTrue(any(isinstance(e, dict) and e.get("type") in {"connected", "subscribed"} for e in events), events)
+        self.mb.entity("posts").create({"title": "ws-live", "status": "draft"})
+        deadline = time.time() + 5
+        while time.time() < deadline and not any(isinstance(e, dict) and (e.get("action") == "insert" or e.get("type") == "change") for e in events):
+            time.sleep(0.1)
+        self.assertTrue(any(isinstance(e, dict) and (e.get("action") == "insert" or e.get("type") == "change") for e in events))
+        self.mb.close_realtime()
+
+    def test_custom_channel_publish(self):
+        try:
+            self.mb.realtime.create_channel({"name": "room", "publish": "auth", "subscribe": "public"})
+        except ClientResponseError as err:
+            if err.status == 404:
+                self.skipTest("custom channels are not available on this server")
+            raise
+        messages = []
+        self.mb.realtime.subscribe("ch:room", lambda e: messages.append(e))
+        time.sleep(0.3)
+        self.mb.realtime.publish("room", {"text": "hello-channel"})
+        deadline = time.time() + 5
+        while time.time() < deadline and "hello-channel" not in str(messages):
+            time.sleep(0.1)
+        self.assertIn("hello-channel", str(messages))
+        self.mb.close_realtime()
+
+    def test_admin_crud(self):
+        created = self.mb.admins.create({"email": "second-admin@example.com", "password": "sdk-test-password-2"})
+        self.assertTrue(created.get("id"))
+        listed = self.mb.admins.list()
+        self.assertTrue(listed)
+        self.mb.admins.update(str(created["id"]), {"email": "second-admin-updated@example.com"})
+        got = self.mb.admins.get(str(created["id"]))
+        self.assertEqual(got["email"], "second-admin-updated@example.com")
+        self.mb.admins.delete(str(created["id"]))
+
+    def test_settings_get_and_update(self):
+        before = self.mb.settings.get()
+        original = str(before.get("orgName") or "")
+        updated = self.mb.settings.set_value("orgName", "SDK Test Org")
+        self.assertEqual(updated.get("orgName"), "SDK Test Org")
+        self.assertEqual(self.mb.settings.get_value("orgName"), "SDK Test Org")
+        self.mb.settings.set_value("orgName", original)
+        guest = MantisBase(self.base, auth_store=AuthStore())
+        with self.assertRaises(ClientResponseError):
+            guest.settings.get()
+
+    def test_migration_notes_entity(self):
+        try:
+            schema = self.mb.schemas.get("notes")
+        except ClientResponseError:
+            self.skipTest("notes migration was not applied by this server version")
+        self.assertTrue(schema)
 
 
 @unittest.skipUnless(_live_enabled(), "set MB_TEST_BIN or MB_INTEGRATION=1")
@@ -50,7 +246,7 @@ class ScriptingDisabledTests(unittest.TestCase):
         try:
             mb = MantisBase(harness.base_url, auth_store=AuthStore())
             self.assertEqual(mb.health()["status"], "OK")
-            with self.assertRaises(Exception):
+            with self.assertRaises(ClientResponseError):
                 mb.send("GET", "/api/v1/custom/health", raw=True)
         finally:
             harness.stop()
