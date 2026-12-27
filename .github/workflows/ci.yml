@@ -12,3 +12,16 @@ jobs:
         with:
           python-version: "3.12"
       - run: PYTHONPATH=src python -m unittest discover -s tests/unit -v
+
+  integration:
+    runs-on: ubuntu-latest
+    needs: unit
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: PYTHONPATH=src python -m unittest tests.integration.test_live -v
+        env:
+          MB_INTEGRATION: "1"
+          MB_TEST_VERSION: v0.4.10
