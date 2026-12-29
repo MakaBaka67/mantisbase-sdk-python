@@ -32,6 +32,11 @@ mb.realtime.create_channel({"name": "room", "subscribe": "public"})
 mb.realtime.subscribe("ch:room", lambda e: print(e))
 mb.realtime.publish("room", {"text": "hello"})
 
+# Admin only
+channels = mb.realtime.list_channels()
+check = mb.schemas.check_rule("@auth.id == @req.body.owner")
+keys = mb.auth("users").list_api_keys(user_id="USER_ID")
+
 # Custom JS routes often return raw JSON (no envelope)
 print(mb.send("GET", "/api/v1/custom/health", raw=True))
 ```

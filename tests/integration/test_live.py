@@ -210,6 +210,63 @@ class LiveTests(unittest.TestCase):
         self.assertIn("hello-channel", str(messages))
         self.mb.close_realtime()
 
+    def test_list_channels(self):
+        try:
+            self.mb.realtime.create_channel({"name": "listed", "publish": "owner", "subscribe": "public"})
+        except ClientResponseError as err:
+            if err.status == 404:
+                self.skipTest("custom channels are not available on this server")
+            raise
+        try:
+            channels = self.mb.realtime.list_channels()
+        except ClientResponseError as err:
+            if err.status in {404, 405}:
+                self.skipTest("channel listing is not available on this server")
+            raise
+        finally:
+            self.mb.realtime.delete_channel("listed")
+        listed = next(c for c in channels if c["name"] == "listed")
+        self.assertEqual(listed["topic"], "ch:listed")
+        self.assertEqual(listed["publish"], "owner")
+        self.assertEqual(listed["subscribers"], 0)
+
+    def test_check_rule(self):
+        try:
+            good = self.mb.schemas.check_rule("@auth.id == @req.body.owner", fields=[{"name": "owner", "type": "string"}])
+        except ClientResponseError as err:
+            if err.status in {404, 405}:
+                self.skipTest("rule checks are not available on this server")
+            raise
+        self.assertTrue(good["valid"])
+        self.assertTrue(good["catalog"])
+        bad = self.mb.schemas.check_rule("@auth.id ==")
+        self.assertFalse(bad["valid"])
+        self.assertTrue(any(d["severity"] == "error" for d in bad["diagnostics"]))
+
+    def test_api_keys_filtered_by_user(self):
+        self.mb.schemas.create({
+            "name": "members",
+            "type": "auth",
+            "fields": [
+                {"name": "email", "type": "string", "required": True, "unique": True},
+                {"name": "password", "type": "string", "required": True},
+                {"name": "name", "type": "string"},
+            ],
+            "rules": PUBLIC_RULES,
+        })
+        first = self.mb.entity("members").create({"email": "keys-1@example.com", "password": "user-pass-1", "name": "K1"})
+        second = self.mb.entity("members").create({"email": "keys-2@example.com", "password": "user-pass-1", "name": "K2"})
+        members = self.mb.auth("members")
+        try:
+            created = members.create_api_key({"user_id": first["id"], "label": "sdk"})
+        except ClientResponseError:
+            created = {}
+        if created.get("user_id") != first["id"]:
+            self.skipTest("admin-managed user keys are not available on this server")
+        members.create_api_key({"user_id": second["id"], "label": "sdk"})
+        self.assertEqual([k["user_id"] for k in members.list_api_keys(user_id=first["id"])], [first["id"]])
+        self.assertEqual({k["user_id"] for k in members.list_api_keys()}, {first["id"], second["id"]})
+
     def test_admin_crud(self):
         created = self.mb.admins.create({"email": "second-admin@example.com", "password": "sdk-test-password-2"})
         self.assertTrue(created.get("id"))

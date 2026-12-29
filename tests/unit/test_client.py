@@ -320,6 +320,33 @@ class ClientTests(unittest.TestCase):
             mb.files.get("posts", "missing")
         self.assertEqual(ctx.exception.status, 404)
 
+    def test_api_key_user_filter(self):
+        mb = self.client("tok")
+        mb.auth("users").list_api_keys()
+        self.assertEqual(Handler.last_path, "/api/v1/auth/users/api-keys")
+        mb.auth("users").list_api_keys(user_id="u 1")
+        self.assertEqual(Handler.last_path, "/api/v1/auth/users/api-keys?user_id=u+1")
+
+    def test_check_rule(self):
+        mb = self.client("tok")
+        mb.schemas.check_rule("@auth.id != null")
+        self.assertEqual((Handler.last_method, Handler.last_path), ("POST", "/api/v1/rules/check"))
+        self.assertEqual(json.loads(Handler.last_body), {"expr": "@auth.id != null", "record": False})
+        mb.schemas.check_rule("@record.owner == @auth.id", record=True, fields=[{"name": "owner"}], user_fields=[{"name": "email"}])
+        self.assertEqual(
+            json.loads(Handler.last_body),
+            {
+                "expr": "@record.owner == @auth.id",
+                "record": True,
+                "fields": [{"name": "owner"}],
+                "userFields": [{"name": "email"}],
+            },
+        )
+
+    def test_list_channels(self):
+        self.client("tok").realtime.list_channels()
+        self.assertEqual((Handler.last_method, Handler.last_path), ("GET", "/api/v1/realtime/channels"))
+
     def test_auto_refresh_expiring_token(self):
         Handler.login_token = jwt_with_exp(int(time.time()) + 5)
         try:
@@ -439,6 +466,8 @@ class ClientTests(unittest.TestCase):
                 lambda: mb.schemas.create({}),
                 lambda: mb.schemas.update("posts", {}),
                 lambda: mb.schemas.delete("posts"),
+                lambda: mb.schemas.check_rule("@auth.id != null"),
+                lambda: mb.realtime.list_channels(),
                 lambda: mb.sys.backups(),
                 lambda: mb.sys.create_backup(),
                 lambda: mb.sys.backup("b1"),

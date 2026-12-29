@@ -399,10 +399,12 @@ class AuthService:
             self.client.auth_store.clear()
             self.client.remember_auth("user")
 
-    def list_api_keys(self):
-        return self.client.send("GET", f"/auth/{self._entity()}/api-keys")
+    def list_api_keys(self, user_id: str | None = None):
+        """List keys. Admins see every key for the entity, or one user's with ``user_id``. Others see only their own."""
+        return self.client.send("GET", f"/auth/{self._entity()}/api-keys", query={"user_id": user_id})
 
     def create_api_key(self, body: dict[str, Any]):
+        """Create a key. Admins must pass ``user_id`` in ``body``. Others create keys only for themselves."""
         return self.client.send("POST", f"/auth/{self._entity()}/api-keys", body=body)
 
     def delete_api_key(self, id: str):
@@ -556,6 +558,25 @@ class SchemaService:
     def delete(self, name_or_id: str):
         return self.client.send("DELETE", f"/schemas/{name_or_id}")
 
+    def check_rule(
+        self,
+        expr: str,
+        record: bool = False,
+        fields: list[dict[str, Any]] | None = None,
+        user_fields: list[dict[str, Any]] | None = None,
+    ):
+        """Check a custom access rule expression. Admin only.
+
+        Invalid expressions return ``valid: False`` with diagnostics instead of raising. Set ``record`` to allow
+        ``@record``. ``fields`` and ``user_fields`` are ``{"name", "type"}`` items for the entity and auth entity.
+        """
+        body: dict[str, Any] = {"expr": expr, "record": record}
+        if fields is not None:
+            body["fields"] = fields
+        if user_fields is not None:
+            body["userFields"] = user_fields
+        return self.client.send("POST", "/rules/check", body=body)
+
 
 class FileService:
     def __init__(self, client: MantisBase):
@@ -646,6 +667,10 @@ class RealtimeService:
 
     def delete_channel_ws(self, name: str):
         self.client.ws_delete_channel(name)
+
+    def list_channels(self):
+        """List every in-memory channel with its owner, modes, and subscriber count. Admin only."""
+        return self.client.send("GET", "/realtime/channels")
 
     def create_channel(self, body: dict[str, Any]):
         return self.client.send("POST", "/realtime/channels", body=body)
