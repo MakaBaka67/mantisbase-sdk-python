@@ -92,7 +92,7 @@ class Harness:
             dest.chmod(0o755)
             binary = dest
         else:
-            tag = os.environ.get("MB_TEST_VERSION") or "v0.4.10"
+            tag = os.environ.get("MB_TEST_VERSION") or "v0.5.0-alpha.2"
             downloaded = download_release(tag, bin_dir)
             binary = bin_dir / downloaded.name
             shutil.copy(downloaded, binary)
