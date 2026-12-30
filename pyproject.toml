@@ -1,6 +1,6 @@
 [project]
 name = "mantisbase-sdk"
-version = "0.5.0"
+version = "0.5.0a2"
 description = "Official Python HTTP SDK for MantisBase"
 readme = "README.md"
 license = { text = "MIT" }
