@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import socket
 import threading
 import time
 import uuid
@@ -300,11 +301,9 @@ class MantisBase:
     def close_realtime(self) -> None:
         self._sse_stop.set()
         self._sse_wake.set()
-        if self._sse_resp is not None:
-            try:
-                self._sse_resp.close()
-            except Exception:
-                pass
+        resp = self._sse_resp
+        if resp is not None:
+            _interrupt_response(resp)
         if self._sse_thread:
             self._sse_thread.join(timeout=1)
         self._sse_thread = None
@@ -338,6 +337,18 @@ class MantisBase:
             return
         data = self.send("POST", self.refresh_path, skip_refresh=True)
         self.auth_store.save(data["token"], data.get("user") or self.auth_store.record)
+
+
+def _interrupt_response(resp: Any) -> None:
+    # resp.close() would wait for the lock held by the reader blocked in readline().
+    # Shutting down the socket ends that read, and the reader then closes the response.
+    sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+    if sock is None:
+        return
+    try:
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except OSError:
+        pass
 
 
 def _is_text_body(raw_body: bytes, ctype: str) -> bool:
