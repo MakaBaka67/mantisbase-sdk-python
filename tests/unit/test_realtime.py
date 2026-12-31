@@ -227,11 +227,20 @@ class WebSocketKeepaliveTests(unittest.TestCase):
 
     def test_realtime_reader_stops_when_ping_goes_unanswered(self):
         server = self._server()
-        rt = RealtimeWs(server.url, timeout=5, ping_interval=0.1, ping_timeout=0.2)
+        rt = RealtimeWs(server.url, timeout=5, ping_interval=0.1, ping_timeout=0.2, reconnect_delay=30)
         self.addCleanup(rt.close)
-        rt.subscribe("posts", lambda e: None)
-        rt._thread.join(3)
-        self.assertFalse(rt._thread.is_alive())
+        seen = []
+        dropped = Event()
+
+        def on_event(event):
+            seen.append(event)
+            if isinstance(event, dict) and event.get("type") == "disconnect":
+                dropped.set()
+
+        rt.subscribe("posts", on_event)
+        self.assertTrue(dropped.wait(3))
+        self.assertTrue(any(isinstance(e, dict) and e.get("type") == "disconnect" for e in seen))
+        self.assertIsNone(rt._ws)
 
     def test_close_wakes_blocked_reader(self):
         for interval in (60, None):
@@ -245,6 +254,217 @@ class WebSocketKeepaliveTests(unittest.TestCase):
                 self.assertFalse(thread.is_alive())
                 self.assertIsInstance(result.get("error"), OSError)
                 self.assertEqual(_recv_frame(conn), (0x8, b""))
+
+
+def _send_close(sock: socket.socket, code: int, reason: str) -> None:
+    payload = struct.pack("!H", code) + reason.encode()
+    sock.sendall(bytes([0x88, len(payload)]) + payload)
+
+
+class ReconnectWsServer:
+    """Accepts repeated WebSocket connections for reconnect tests."""
+
+    def __init__(self):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(0.2)
+        self.port = self.listener.getsockname()[1]
+        self.url = f"ws://127.0.0.1:{self.port}/api/v1/realtime/ws"
+        self.connections: list[socket.socket] = []
+        self.subscribes: list[str] = []
+        self._stop = Event()
+        self.thread = Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                conn, _ = self.listener.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                return
+            conn.settimeout(5)
+            req = _read_http(conn)
+            key = next(
+                line.split(":", 1)[1].strip()
+                for line in req.split("\r\n")
+                if line.lower().startswith("sec-websocket-key:")
+            )
+            conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {_ws_accept(key)}\r\n\r\n"
+                ).encode()
+            )
+            self.connections.append(conn)
+            Thread(target=self._read, args=(conn,), daemon=True).start()
+
+    def _read(self, conn: socket.socket):
+        try:
+            while not self._stop.is_set():
+                opcode, payload = _recv_frame(conn)
+                if opcode == 0x8:
+                    return
+                if opcode == 0x1:
+                    text = payload.decode()
+                    if "subscribe" in text:
+                        self.subscribes.append(text)
+                        _send_text(conn, json.dumps({"type": "connected", "client_id": f"rt_ws_{len(self.connections)}"}))
+        except (OSError, ConnectionError, struct.error):
+            return
+
+    def wait_for_connections(self, count: int, timeout: float = 3) -> socket.socket:
+        deadline = time.time() + timeout
+        while time.time() < deadline and len(self.connections) < count:
+            time.sleep(0.02)
+        if len(self.connections) < count:
+            raise TimeoutError(f"expected {count} connections, got {len(self.connections)}")
+        return self.connections[count - 1]
+
+    def drop(self, conn: socket.socket) -> None:
+        try:
+            conn.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        conn.close()
+
+    def close(self):
+        self._stop.set()
+        self.listener.close()
+        for conn in self.connections:
+            self.drop(conn)
+        self.thread.join(timeout=2)
+
+
+class SseReconnectHandler(BaseHTTPRequestHandler):
+    connections = 0
+    posted = []
+
+    def log_message(self, *_args):
+        return
+
+    def do_GET(self):
+        if not self.path.startswith("/api/v1/realtime"):
+            self.send_error(404)
+            return
+        SseReconnectHandler.connections += 1
+        n = SseReconnectHandler.connections
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        connected = {"client_id": f"rt_sse_{n}", "topics": ["posts"]}
+        self.wfile.write(f"event: connected\ndata: {json.dumps(connected)}\n\n".encode())
+        self.wfile.flush()
+        if n == 1:
+            return
+        change = {"action": "insert", "entity": "posts", "topic": "posts", "data": {"id": "2"}}
+        self.wfile.write(f"event: change\ndata: {json.dumps(change)}\n\n".encode())
+        self.wfile.flush()
+        time.sleep(1)
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length") or 0)
+        body = json.loads(self.rfile.read(n) or b"{}")
+        SseReconnectHandler.posted.append(body)
+        raw = json.dumps({"status": 200, "data": body, "error": ""}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+
+class RealtimeReconnectTests(unittest.TestCase):
+    def _wait(self, predicate, timeout=3):
+        deadline = time.time() + timeout
+        while time.time() < deadline and not predicate():
+            time.sleep(0.02)
+        self.assertTrue(predicate())
+
+    def test_server_close_notifies_and_resubscribes(self):
+        server = ReconnectWsServer()
+        self.addCleanup(server.close)
+        rt = RealtimeWs(server.url, timeout=2, ping_interval=None, reconnect_delay=0.05)
+        self.addCleanup(rt.close)
+        seen = []
+        rt.subscribe("posts", seen.append)
+        conn = server.wait_for_connections(1)
+        self._wait(lambda: any(isinstance(e, dict) and e.get("type") == "connected" for e in seen))
+        _send_close(conn, 1000, "idle_timeout")
+        self._wait(lambda: any(isinstance(e, dict) and e.get("type") == "disconnect" for e in seen))
+        disconnect = next(e for e in seen if isinstance(e, dict) and e.get("type") == "disconnect")
+        self.assertEqual(disconnect["code"], 1000)
+        self.assertEqual(disconnect["reason"], "idle_timeout")
+        second = server.wait_for_connections(2)
+        self._wait(lambda: len(server.subscribes) >= 2)
+        self.assertIn("posts", server.subscribes[1])
+        _send_text(second, json.dumps({"type": "change", "topic": "posts", "action": "insert"}))
+        self._wait(lambda: any(isinstance(e, dict) and e.get("action") == "insert" for e in seen))
+
+    def test_dropped_connection_reconnects(self):
+        server = ReconnectWsServer()
+        self.addCleanup(server.close)
+        rt = RealtimeWs(server.url, timeout=2, ping_interval=None, reconnect_delay=0.05)
+        self.addCleanup(rt.close)
+        seen = []
+        rt.subscribe("posts", seen.append)
+        conn = server.wait_for_connections(1)
+        self._wait(lambda: any(isinstance(e, dict) and e.get("client_id") == "rt_ws_1" for e in seen))
+        server.drop(conn)
+        self._wait(lambda: any(isinstance(e, dict) and e.get("type") == "disconnect" for e in seen))
+        second = server.wait_for_connections(2)
+        _send_text(second, json.dumps({"type": "change", "topic": "posts", "row_id": "9"}))
+        self._wait(lambda: any(isinstance(e, dict) and e.get("row_id") == "9" for e in seen))
+
+    def test_subscribe_after_drop_reconnects(self):
+        server = ReconnectWsServer()
+        self.addCleanup(server.close)
+        rt = RealtimeWs(server.url, timeout=2, ping_interval=None, reconnect_delay=30)
+        self.addCleanup(rt.close)
+        seen = []
+        rt.subscribe("posts", seen.append)
+        conn = server.wait_for_connections(1)
+        self._wait(lambda: rt.client_id == "rt_ws_1")
+        server.drop(conn)
+        self._wait(lambda: any(isinstance(e, dict) and e.get("type") == "disconnect" for e in seen))
+        self.assertIsNone(rt._ws)
+        rt.subscribe("posts", seen.append)
+        server.wait_for_connections(2)
+        self._wait(lambda: rt.client_id == "rt_ws_2")
+
+    def test_close_stops_reconnect(self):
+        server = ReconnectWsServer()
+        self.addCleanup(server.close)
+        rt = RealtimeWs(server.url, timeout=2, ping_interval=None, reconnect_delay=30)
+        rt.subscribe("posts", lambda e: None)
+        conn = server.wait_for_connections(1)
+        server.drop(conn)
+        time.sleep(0.1)
+        rt.close()
+        self.assertFalse(rt._thread and rt._thread.is_alive())
+        time.sleep(0.2)
+        self.assertEqual(len(server.connections), 1)
+
+    def test_sse_reconnects_after_stream_ends(self):
+        SseReconnectHandler.connections = 0
+        SseReconnectHandler.posted = []
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), SseReconnectHandler)
+        thread = Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        host, port = httpd.server_address
+        mb = MantisBase(f"http://{host}:{port}", auth_store=AuthStore())
+        mb._sse_reconnect_delay = 0.05
+        self.addCleanup(mb.close_realtime)
+        seen = []
+        mb.entity("posts").subscribe("*", seen.append)
+        self._wait(lambda: any(isinstance(e, dict) and e.get("type") == "disconnect" for e in seen))
+        self._wait(lambda: any(isinstance(e, dict) and e.get("data", {}).get("id") == "2" for e in seen))
+        self.assertGreaterEqual(SseReconnectHandler.connections, 2)
 
 
 class RealtimeUnitTests(unittest.TestCase):
