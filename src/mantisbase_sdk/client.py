@@ -43,6 +43,9 @@ class MantisBase:
         self.auth_store = auth_store or AuthStore()
         self.timeout = timeout
         self.refresh_path: str | None = None
+        # Refreshing revokes the old token, so only one refresh may run at a time.
+        # Reentrant because auth store listeners run while it is held.
+        self._refresh_lock = threading.RLock()
         self._sse_handlers: dict[str, list[Callable[[Any], None]]] = {}
         self._sse_thread: threading.Thread | None = None
         self._sse_stop = threading.Event()
@@ -270,9 +273,11 @@ class MantisBase:
             return
         topics = [t for t in self._sse_handlers if t != "*"]
         body: dict[str, Any] = {"client_id": self._sse_client_id, "topics": topics}
-        if self.auth_store.token:
-            body["token"] = self.auth_store.token
         try:
+            # The server prefers the token in the body, so refresh before copying it there.
+            self._maybe_refresh("/realtime")
+            if self.auth_store.token:
+                body["token"] = self.auth_store.token
             self.send("POST", "/realtime", body=body)
         except ClientResponseError:
             pass
@@ -333,15 +338,25 @@ class MantisBase:
         else:
             self.refresh_path = None
 
+    def _needs_refresh(self) -> bool:
+        token = self.auth_store.token
+        return bool(token and self.refresh_path and token_expires_soon(token))
+
     def _maybe_refresh(self, path: str) -> None:
-        if not self.auth_store.token or not self.refresh_path:
-            return
         if "/refresh" in path or "/login" in path or "/logout" in path:
             return
-        if not token_expires_soon(self.auth_store.token):
+        if not self._needs_refresh():
             return
-        data = self.send("POST", self.refresh_path, skip_refresh=True)
-        self.auth_store.save(data["token"], data.get("user") or self.auth_store.record)
+        with self._refresh_lock:
+            # Another thread may have refreshed while this one waited.
+            if self._needs_refresh() and self.refresh_path:
+                self._refresh(self.refresh_path)
+
+    def _refresh(self, path: str):
+        with self._refresh_lock:
+            data = self.send("POST", path, skip_refresh=True)
+            self.auth_store.save(data["token"], data.get("user") or self.auth_store.record)
+            return data
 
 
 def _interrupt_response(resp: Any) -> None:
@@ -447,8 +462,7 @@ class AuthService:
         return f"{url}?{urlencode({'token': token})}"
 
     def refresh(self):
-        data = self.client.send("POST", f"/auth/{self._entity()}/refresh", skip_refresh=True)
-        self.client.auth_store.save(data["token"], data.get("user") or self.client.auth_store.record)
+        data = self.client._refresh(f"/auth/{self._entity()}/refresh")
         self.client.remember_auth("user", self._entity())
         return data
 
@@ -503,8 +517,7 @@ class AdminService:
         return self.login(identity, password)
 
     def refresh(self):
-        data = self.client.send("POST", "/sys/admins/refresh", skip_refresh=True)
-        self.client.auth_store.save(data["token"], data.get("user") or self.client.auth_store.record)
+        data = self.client._refresh("/sys/admins/refresh")
         self.client.remember_auth("admin")
         return data
 
