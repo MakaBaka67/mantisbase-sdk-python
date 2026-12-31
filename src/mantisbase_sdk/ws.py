@@ -12,6 +12,8 @@ import time
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from ._dispatch import dispatch_event
+
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PING_INTERVAL = 20.0
 PING_TIMEOUT = 20.0
@@ -433,14 +435,4 @@ class RealtimeWs:
         rec = data if isinstance(data, dict) else {}
         if rec.get("type") == "connected":
             self.client_id = str(rec.get("client_id") or "")
-        self._dispatch("*", data)
-        for topic in list(self._handlers):
-            self._dispatch(topic, data)
-        if rec.get("entity"):
-            self._dispatch(str(rec["entity"]), data)
-        if rec.get("topic"):
-            self._dispatch(str(rec["topic"]), data)
-
-    def _dispatch(self, topic: str, data: Any) -> None:
-        for cb in list(self._handlers.get(topic) or []):
-            cb(data)
+        dispatch_event(self._handlers, data)
