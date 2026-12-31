@@ -216,6 +216,73 @@ class LiveTests(unittest.TestCase):
             time.sleep(0.05)
         self.assertTrue(received(), events)
 
+    def _assert_exact_delivery(self, transport):
+        self._ensure_posts()
+        try:
+            self.mb.schemas.get("others")
+        except ClientResponseError:
+            self.mb.schemas.create({
+                "name": "others",
+                "type": "base",
+                "fields": [{"name": "title", "type": "string"}],
+                "rules": PUBLIC_RULES,
+            })
+        room = f"dispatch-{transport}"
+        self.mb.realtime.create_channel({"name": room, "publish": "auth", "subscribe": "public"})
+        self.addCleanup(self.mb.close_realtime)
+        # The server drops the channel once its owner's last session closes.
+        self.addCleanup(self.mb.realtime.delete_channel, room)
+        row = str(self.mb.entity("posts").create({"title": "seed", "status": "draft"})["id"])
+        row_topic, channel = f"posts:{row}", f"ch:{room}"
+        topics = ["*", "posts", row_topic, "others", channel]
+        seen = {topic: [] for topic in topics}
+        subscribe = self.mb.subscribe if transport == "sse" else self.mb.subscribe_ws
+        for topic in topics:
+            subscribe(topic, seen[topic].append)
+
+        def wait_for(predicate):
+            deadline = time.time() + 5
+            while time.time() < deadline and not predicate():
+                time.sleep(0.05)
+            self.assertTrue(predicate(), seen)
+
+        def count(sub, /, **match):
+            return sum(all(e.get(k) == v for k, v in match.items()) for e in seen[sub])
+
+        if transport == "ws":
+            wait_for(lambda: any(
+                e.get("type") == "subscribed" and set(topics[1:]) <= set(e.get("topics") or [])
+                for e in seen["*"]
+            ))
+
+        created = str(self.mb.entity("posts").create({"title": "once", "status": "draft"})["id"])
+        self.mb.entity("posts").update(row, {"title": "once-row"})
+        self.mb.realtime.publish(room, {"text": "once"})
+        insert = {"action": "insert", "row_id": created}
+        update = {"action": "update", "row_id": row}
+        message = {"topic": channel}
+        wait_for(lambda: all(count("*", **m) for m in (insert, update, message)))
+        # Leave time for any duplicate to arrive before counting.
+        time.sleep(0.5)
+
+        expected = {
+            "*": (1, 1, 1),
+            "posts": (1, 1, 0),
+            row_topic: (0, 1, 0),
+            "others": (0, 0, 0),
+            channel: (0, 0, 1),
+        }
+        actual = {t: (count(t, **insert), count(t, **update), count(t, **message)) for t in topics}
+        self.assertEqual(actual, expected)
+        # Only the first subscriber is sure to be registered when the connected event arrives.
+        self.assertEqual(sum("client_id" in e for e in seen["*"]), 1)
+
+    def test_sse_delivers_each_event_once(self):
+        self._assert_exact_delivery("sse")
+
+    def test_websocket_delivers_each_event_once(self):
+        self._assert_exact_delivery("ws")
+
     def test_custom_channel_publish(self):
         try:
             self.mb.realtime.create_channel({"name": "room", "publish": "auth", "subscribe": "public"})

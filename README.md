@@ -43,6 +43,16 @@ print(mb.send("GET", "/api/v1/custom/health", raw=True))
 
 HTTP uses the standard library (`urllib.request` and a small RFC 6455 client). There is no async client in this release. Tokens that expire within 30 seconds refresh automatically.
 
+## Realtime events
+
+SSE and WebSocket subscriptions deliver each event once per callback.
+
+- A change or channel event goes to subscribers of its topic. A change to a row reaches both `posts` and `posts:<id>` subscribers, and `posts:*` works like `posts`.
+- Events about the connection itself go to every subscriber. These include `connected`, `subscribed`, `ping`, `error`, `disconnect`, and replies to WebSocket channel commands.
+- `*` receives every event on the connection.
+
+If the same callback is registered on several matching topics, it is still called once per event.
+
 ## Docs
 
 ```bash

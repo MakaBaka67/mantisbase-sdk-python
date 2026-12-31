@@ -10,6 +10,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
+from ._dispatch import dispatch_event
 from .auth_store import AuthStore, token_expires_soon
 from .errors import ClientResponseError
 from .sse import take_sse_frames
@@ -142,6 +143,13 @@ class MantisBase:
         return self.api_url(f"/files/{entity}/{filename}")
 
     def subscribe(self, topic: str, cb: Callable[[Any], None]) -> Callable[[], None]:
+        """Subscribe to ``topic`` over SSE and return a function that unsubscribes.
+
+        ``cb`` is called once for each event on ``topic``. An entity topic also receives changes
+        tagged with one of its row topics, and ``*`` receives every event on the connection.
+        Connection events such as ``connected``, ``ping``, ``error``, and ``disconnect``
+        go to every subscriber.
+        """
         self._sse_handlers.setdefault(topic, []).append(cb)
         self._ensure_sse()
         self._sync_sse_topics()
@@ -255,13 +263,7 @@ class MantisBase:
             self._sse_client_id = str(rec.get("client_id") or "")
             self._sse_connected.set()
             self._sync_sse_topics()
-        self._dispatch("*", data)
-        for topic in list(self._sse_handlers):
-            self._dispatch(topic, data)
-        if rec.get("entity"):
-            self._dispatch(str(rec["entity"]), data)
-        if rec.get("topic"):
-            self._dispatch(str(rec["topic"]), data)
+        dispatch_event(self._sse_handlers, data)
 
     def _sync_sse_topics(self) -> None:
         if not self._sse_client_id:
@@ -275,11 +277,14 @@ class MantisBase:
         except ClientResponseError:
             pass
 
-    def _dispatch(self, topic: str, data: Any) -> None:
-        for cb in list(self._sse_handlers.get(topic) or []):
-            cb(data)
-
     def subscribe_ws(self, topic: str, cb: Callable[[Any], None]) -> Callable[[], None]:
+        """Subscribe to ``topic`` over WebSocket and return a function that unsubscribes.
+
+        ``cb`` is called once for each event on ``topic``. An entity topic also receives changes
+        tagged with one of its row topics, and ``*`` receives every event on the connection.
+        Connection events such as ``connected``, ``subscribed``, ``error``, and ``disconnect``
+        go to every subscriber.
+        """
         return self._ensure_ws().subscribe(topic, cb)
 
     def unsubscribe_ws(self, topic: str | None = None, cb: Callable[[Any], None] | None = None) -> None:
