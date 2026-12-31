@@ -87,11 +87,7 @@ class LiveTests(unittest.TestCase):
                     "delete": {"mode": "", "expr": ""},
                 },
             }
-            try:
-                self.mb.schemas.create(users_schema)
-            except ClientResponseError:
-                users_schema["fields"][1]["type"] = "string"
-                self.mb.schemas.create(users_schema)
+            self.mb.schemas.create(users_schema)
             self.mb.entity("users").create({"email": "user@example.com", "password": "user-pass-1", "name": "User"})
         guest = MantisBase(self.base, auth_store=AuthStore())
         guest.auth("users").login("user@example.com", "user-pass-1")
@@ -139,16 +135,11 @@ class LiveTests(unittest.TestCase):
 
     def test_batch_and_sse_connected(self):
         self._ensure_posts()
-        try:
-            batch = self.mb.entity("posts").batch_create([
-                {"title": "b1", "status": "published"},
-                {"title": "b2", "status": "published"},
-            ])
-            self.assertTrue(batch)
-        except ClientResponseError as err:
-            if err.status != 404:
-                raise
-            self.skipTest("batch routes are not available on this server")
+        batch = self.mb.entity("posts").batch_create([
+            {"title": "b1", "status": "published"},
+            {"title": "b2", "status": "published"},
+        ])
+        self.assertTrue(batch)
         seen = []
         self.mb.entity("posts").subscribe("*", lambda e: seen.append(e))
         deadline = time.time() + 5
@@ -170,15 +161,10 @@ class LiveTests(unittest.TestCase):
                 ],
                 "rules": PUBLIC_RULES,
             })
-        try:
-            created = self.mb.entity("docs").create(
-                {"title": "Spec"},
-                files={"attachment": ("note.txt", b"hello-file", "text/plain")},
-            )
-        except ClientResponseError as err:
-            if err.status in {400, 404, 415}:
-                self.skipTest(f"multipart file create is not available: {err}")
-            raise
+        created = self.mb.entity("docs").create(
+            {"title": "Spec"},
+            files={"attachment": ("note.txt", b"hello-file", "text/plain")},
+        )
         filename = str(created.get("attachment") or "")
         self.assertTrue(filename)
         body = self.mb.files.get("docs", filename)
@@ -345,12 +331,7 @@ class LiveTests(unittest.TestCase):
         self._assert_exact_delivery("ws")
 
     def test_custom_channel_publish(self):
-        try:
-            self.mb.realtime.create_channel({"name": "room", "publish": "auth", "subscribe": "public"})
-        except ClientResponseError as err:
-            if err.status == 404:
-                self.skipTest("custom channels are not available on this server")
-            raise
+        self.mb.realtime.create_channel({"name": "room", "publish": "auth", "subscribe": "public"})
         messages = []
         self.mb.realtime.subscribe("ch:room", lambda e: messages.append(e))
         time.sleep(0.3)
@@ -362,32 +343,16 @@ class LiveTests(unittest.TestCase):
         self.mb.close_realtime()
 
     def test_list_channels(self):
-        try:
-            self.mb.realtime.create_channel({"name": "listed", "publish": "owner", "subscribe": "public"})
-        except ClientResponseError as err:
-            if err.status == 404:
-                self.skipTest("custom channels are not available on this server")
-            raise
-        try:
-            channels = self.mb.realtime.list_channels()
-        except ClientResponseError as err:
-            if err.status in {404, 405}:
-                self.skipTest("channel listing is not available on this server")
-            raise
-        finally:
-            self.mb.realtime.delete_channel("listed")
+        self.mb.realtime.create_channel({"name": "listed", "publish": "owner", "subscribe": "public"})
+        self.addCleanup(self.mb.realtime.delete_channel, "listed")
+        channels = self.mb.realtime.list_channels()
         listed = next(c for c in channels if c["name"] == "listed")
         self.assertEqual(listed["topic"], "ch:listed")
         self.assertEqual(listed["publish"], "owner")
         self.assertEqual(listed["subscribers"], 0)
 
     def test_check_rule(self):
-        try:
-            good = self.mb.schemas.check_rule("@auth.id == @req.body.owner", fields=[{"name": "owner", "type": "string"}])
-        except ClientResponseError as err:
-            if err.status in {404, 405}:
-                self.skipTest("rule checks are not available on this server")
-            raise
+        good = self.mb.schemas.check_rule("@auth.id == @req.body.owner", fields=[{"name": "owner", "type": "string"}])
         self.assertTrue(good["valid"])
         self.assertTrue(good["catalog"])
         bad = self.mb.schemas.check_rule("@auth.id ==")
@@ -408,12 +373,8 @@ class LiveTests(unittest.TestCase):
         first = self.mb.entity("members").create({"email": "keys-1@example.com", "password": "user-pass-1", "name": "K1"})
         second = self.mb.entity("members").create({"email": "keys-2@example.com", "password": "user-pass-1", "name": "K2"})
         members = self.mb.auth("members")
-        try:
-            created = members.create_api_key({"user_id": first["id"], "label": "sdk"})
-        except ClientResponseError:
-            created = {}
-        if created.get("user_id") != first["id"]:
-            self.skipTest("admin-managed user keys are not available on this server")
+        created = members.create_api_key({"user_id": first["id"], "label": "sdk"})
+        self.assertEqual(created.get("user_id"), first["id"])
         members.create_api_key({"user_id": second["id"], "label": "sdk"})
         self.assertEqual([k["user_id"] for k in members.list_api_keys(user_id=first["id"])], [first["id"]])
         self.assertEqual({k["user_id"] for k in members.list_api_keys()}, {first["id"], second["id"]})
@@ -440,10 +401,7 @@ class LiveTests(unittest.TestCase):
             guest.settings.get()
 
     def test_migration_notes_entity(self):
-        try:
-            schema = self.mb.schemas.get("notes")
-        except ClientResponseError:
-            self.skipTest("notes migration was not applied by this server version")
+        schema = self.mb.schemas.get("notes")
         self.assertTrue(schema)
 
 
