@@ -3,6 +3,7 @@ import time
 import unittest
 
 from mantisbase_sdk import AuthStore, ClientResponseError, MantisBase
+from mantisbase_sdk.ws import RealtimeWs, ws_url
 
 from .harness import start_harness
 
@@ -192,6 +193,24 @@ class LiveTests(unittest.TestCase):
             time.sleep(0.1)
         self.assertTrue(any(isinstance(e, dict) and (e.get("action") == "insert" or e.get("type") == "change") for e in events))
         self.mb.close_realtime()
+
+    def test_websocket_survives_idle_with_pings(self):
+        self._ensure_posts()
+        rt = RealtimeWs(ws_url(self.base), timeout=0.5, ping_interval=0.2, ping_timeout=2)
+        self.addCleanup(rt.close)
+        events = []
+        rt.subscribe("posts", events.append)
+        time.sleep(1.5)
+        self.assertTrue(rt._thread.is_alive())
+        created = self.mb.entity("posts").create({"title": "ws-idle", "status": "draft"})
+        deadline = time.time() + 5
+
+        def received():
+            return any(isinstance(e, dict) and e.get("row_id") == created["id"] for e in events)
+
+        while time.time() < deadline and not received():
+            time.sleep(0.05)
+        self.assertTrue(received(), events)
 
     def test_custom_channel_publish(self):
         try:

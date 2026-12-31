@@ -9,7 +9,7 @@ import time
 import unittest
 
 from mantisbase_sdk import AuthStore, MantisBase, parse_sse_chunk, take_sse_frames, ws_url
-from mantisbase_sdk.ws import WS_GUID, WebSocketClient
+from mantisbase_sdk.ws import WS_GUID, RealtimeWs, WebSocketClient
 
 
 class SseHandler(BaseHTTPRequestHandler):
@@ -75,6 +75,176 @@ def _send_text(sock: socket.socket, text: str) -> None:
     payload = text.encode()
     header = bytes([0x81, len(payload)])
     sock.sendall(header + payload)
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = b""
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("client closed")
+        buf += chunk
+    return buf
+
+
+def _recv_frame(sock: socket.socket) -> tuple[int, bytes]:
+    hdr = _recv_exact(sock, 2)
+    n = hdr[1] & 0x7F
+    if n == 126:
+        n = struct.unpack("!H", _recv_exact(sock, 2))[0]
+    mask = _recv_exact(sock, 4)
+    payload = _recv_exact(sock, n)
+    return hdr[0] & 0x0F, bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+
+
+class FakeWsServer:
+    """Accepts one WebSocket connection and hands it to the test."""
+
+    def __init__(self, handshake: bool = True):
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        self.listener.settimeout(5)
+        self.port = self.listener.getsockname()[1]
+        self.url = f"ws://127.0.0.1:{self.port}/api/v1/realtime/ws"
+        self.conn = None
+        self.accepted = Event()
+        self.handshake = handshake
+        self.thread = Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        try:
+            self.conn, _ = self.listener.accept()
+        except OSError:
+            return
+        self.conn.settimeout(5)
+        req = _read_http(self.conn)
+        if self.handshake:
+            key = next(
+                line.split(":", 1)[1].strip()
+                for line in req.split("\r\n")
+                if line.lower().startswith("sec-websocket-key:")
+            )
+            self.conn.sendall(
+                (
+                    "HTTP/1.1 101 Switching Protocols\r\n"
+                    "Upgrade: websocket\r\n"
+                    "Connection: Upgrade\r\n"
+                    f"Sec-WebSocket-Accept: {_ws_accept(key)}\r\n\r\n"
+                ).encode()
+            )
+        self.accepted.set()
+
+    def connection(self) -> socket.socket:
+        if not self.accepted.wait(5):
+            raise TimeoutError("no client connected")
+        return self.conn
+
+    def close(self):
+        self.listener.close()
+        if self.conn:
+            self.conn.close()
+
+
+class WebSocketKeepaliveTests(unittest.TestCase):
+    def _server(self, **kwargs) -> FakeWsServer:
+        server = FakeWsServer(**kwargs)
+        self.addCleanup(server.close)
+        return server
+
+    def _connect(self, **kwargs):
+        server = self._server()
+        client = WebSocketClient(**kwargs)
+        client.connect(server.url)
+        self.addCleanup(client.close)
+        return client, server.connection()
+
+    def _recv_in_background(self, client):
+        result = {}
+
+        def run():
+            try:
+                result["value"] = client.recv()
+            except Exception as err:
+                result["error"] = err
+
+        thread = Thread(target=run, daemon=True)
+        thread.start()
+        return thread, result
+
+    def test_event_arrives_after_idle_longer_than_timeout(self):
+        server = self._server()
+        mb = MantisBase(f"http://127.0.0.1:{server.port}", auth_store=AuthStore(), timeout=0.3)
+        self.addCleanup(mb.close_realtime)
+        seen = []
+        got = Event()
+
+        def on_event(event):
+            seen.append(event)
+            got.set()
+
+        mb.subscribe_ws("posts", on_event)
+        conn = server.connection()
+        time.sleep(0.8)
+        _send_text(conn, json.dumps({"type": "change", "topic": "posts"}))
+        self.assertTrue(got.wait(3))
+        self.assertEqual(seen[0]["type"], "change")
+
+    def test_handshake_still_times_out(self):
+        server = self._server(handshake=False)
+        client = WebSocketClient(timeout=0.2)
+        with self.assertRaises(TimeoutError):
+            client.connect(server.url)
+
+    def test_answered_pings_keep_connection_open(self):
+        client, conn = self._connect(timeout=1, ping_interval=0.1, ping_timeout=1)
+        thread, result = self._recv_in_background(client)
+        for _ in range(3):
+            self.assertEqual(_recv_frame(conn), (0x9, b""))
+            conn.sendall(bytes([0x8A, 0]))
+        _send_text(conn, "hello")
+        thread.join(3)
+        self.assertEqual(result, {"value": "hello"})
+
+    def test_ping_between_parts_of_a_frame(self):
+        client, conn = self._connect(timeout=1, ping_interval=0.1, ping_timeout=1)
+        thread, result = self._recv_in_background(client)
+        conn.sendall(bytes([0x81, 5]) + b"he")
+        self.assertEqual(_recv_frame(conn), (0x9, b""))
+        conn.sendall(b"llo")
+        thread.join(3)
+        self.assertEqual(result, {"value": "hello"})
+
+    def test_unanswered_ping_closes_connection(self):
+        client, conn = self._connect(timeout=5, ping_interval=0.1, ping_timeout=0.2)
+        start = time.monotonic()
+        with self.assertRaises(TimeoutError):
+            client.recv()
+        self.assertLess(time.monotonic() - start, 3)
+        self.assertEqual(_recv_frame(conn), (0x9, b""))
+        self.assertEqual(conn.recv(1), b"")
+        with self.assertRaises(ConnectionError):
+            client.send("late")
+
+    def test_realtime_reader_stops_when_ping_goes_unanswered(self):
+        server = self._server()
+        rt = RealtimeWs(server.url, timeout=5, ping_interval=0.1, ping_timeout=0.2)
+        self.addCleanup(rt.close)
+        rt.subscribe("posts", lambda e: None)
+        rt._thread.join(3)
+        self.assertFalse(rt._thread.is_alive())
+
+    def test_close_wakes_blocked_reader(self):
+        for interval in (60, None):
+            with self.subTest(ping_interval=interval):
+                client, conn = self._connect(timeout=5, ping_interval=interval)
+                thread, result = self._recv_in_background(client)
+                time.sleep(0.1)
+                self.assertTrue(thread.is_alive())
+                client.close()
+                thread.join(2)
+                self.assertFalse(thread.is_alive())
+                self.assertIsInstance(result.get("error"), OSError)
+                self.assertEqual(_recv_frame(conn), (0x8, b""))
 
 
 class RealtimeUnitTests(unittest.TestCase):
