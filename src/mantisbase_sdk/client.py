@@ -149,6 +149,10 @@ class MantisBase:
         tagged with one of its row topics, and ``*`` receives every event on the connection.
         Connection events such as ``connected``, ``ping``, ``error``, and ``disconnect``
         go to every subscriber.
+
+        Each event is a dict whose ``type`` matches the WebSocket name: ``connected``,
+        ``change``, ``channel.message``, ``channel.closed``, ``error``, ``disconnect``, or
+        ``ping``, which only SSE sends.
         """
         self._sse_handlers.setdefault(topic, []).append(cb)
         self._ensure_sse()
@@ -255,15 +259,12 @@ class MantisBase:
         self._on_sse("disconnect", {"type": "disconnect", "reason": reason})
 
     def _on_sse(self, event: str, data: Any) -> None:
-        payload = data if isinstance(data, dict) else {"data": data}
-        if isinstance(payload, dict) and "event" not in payload:
-            payload = {**payload, "event": event} if isinstance(data, dict) else payload
-        rec = data if isinstance(data, dict) else {}
+        payload = _typed_sse_event(event, data)
         if event == "connected":
-            self._sse_client_id = str(rec.get("client_id") or "")
+            self._sse_client_id = str(payload.get("client_id") or "")
             self._sse_connected.set()
             self._sync_sse_topics()
-        dispatch_event(self._sse_handlers, data)
+        dispatch_event(self._sse_handlers, payload)
 
     def _sync_sse_topics(self) -> None:
         if not self._sse_client_id:
@@ -342,6 +343,17 @@ class MantisBase:
             return
         data = self.send("POST", self.refresh_path, skip_refresh=True)
         self.auth_store.save(data["token"], data.get("user") or self.auth_store.record)
+
+
+def _typed_sse_event(event: str, data: Any) -> dict[str, Any]:
+    """Copy an SSE payload and give it the ``type`` used for the same event over WebSocket."""
+    payload = dict(data) if isinstance(data, dict) else {"data": data}
+    if event in ("message", "closed") and str(payload.get("topic") or "").startswith("ch:"):
+        event = f"channel.{event}"
+    payload["type"] = event
+    if event == "error" and "reason" in payload:
+        payload.setdefault("message", payload["reason"])
+    return payload
 
 
 def _interrupt_response(resp: Any) -> None:
