@@ -115,7 +115,7 @@ class Harness:
             env=env,
         )
         if not self.disable_scripting:
-            subprocess.run(
+            subprocess.check_call(
                 [
                     str(binary),
                     "--data-dir", str(data_dir),
@@ -124,7 +124,6 @@ class Harness:
                     "migrate", "apply", "--up",
                 ],
                 env=env,
-                check=False,
             )
         port = free_port()
         args = [
@@ -164,4 +163,9 @@ class Harness:
 
 
 def start_harness(disable_scripting: bool = False) -> Harness:
-    return Harness(disable_scripting=disable_scripting).start()
+    harness = Harness(disable_scripting=disable_scripting)
+    try:
+        return harness.start()
+    except Exception:
+        harness.stop()
+        raise
