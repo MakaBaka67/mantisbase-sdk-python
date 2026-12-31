@@ -94,7 +94,7 @@ PYTHONPATH=src python -m unittest discover -s tests/unit -v
 MB_INTEGRATION=1 PYTHONPATH=src python -m unittest tests.integration.test_live -v
 ```
 
-`MB_TEST_VERSION` pins the GitHub Release tag (default `v0.5.0-alpha.2`). `MB_TEST_BIN` can point at a local binary. Unit tests mock HTTP and cover each public method with a success case and a main HTTP failure. Integration tests download a release unless `MB_TEST_BIN` is set.
+`MB_TEST_VERSION` pins the GitHub Release tag (default `v0.5.0-alpha.2`). `MB_TEST_BIN` can point at a local binary. Unit tests mock HTTP and check the request each public method sends. When you add a method, add a case for it to `CASES` in `tests/unit/test_client.py`. Integration tests download a release unless `MB_TEST_BIN` is set.
 
 ## License
 

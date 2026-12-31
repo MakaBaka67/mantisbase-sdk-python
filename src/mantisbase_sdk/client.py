@@ -547,7 +547,7 @@ class AdminService:
             return self.client.send("POST", "/sys/admins/logout", skip_refresh=True)
         finally:
             self.client.auth_store.clear()
-            self.client.remember_auth("admin")
+            self.client.remember_auth("")
 
     def setup(self, body: dict[str, Any]):
         return self.client.send("POST", "/sys/admins/setup", body=body)
