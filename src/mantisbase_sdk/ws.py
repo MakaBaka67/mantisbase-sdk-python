@@ -12,6 +12,8 @@ from typing import Any, Callable
 from urllib.parse import urlparse
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+PING_INTERVAL = 20.0
+PING_TIMEOUT = 20.0
 
 
 def ws_url(base_url: str, token: str | None = None) -> str:
@@ -46,10 +48,39 @@ def _accept_key(key: str) -> str:
     return base64.b64encode(digest).decode()
 
 
+def _close_socket(sock: socket.socket) -> None:
+    # shutdown() wakes a reader blocked in another thread; close() alone does not on Linux.
+    # The base method is used so an SSLSocket keeps its TLS state until it is closed.
+    try:
+        socket.socket.shutdown(sock, socket.SHUT_RDWR)
+    except OSError:
+        pass
+    try:
+        sock.close()
+    except OSError:
+        pass
+
+
 class WebSocketClient:
-    def __init__(self, timeout: float = 30) -> None:
+    """Minimal WebSocket client.
+
+    ``timeout`` bounds connecting and the handshake. Afterwards ``recv()`` waits for data
+    and sends a ping frame after ``ping_interval`` seconds of silence. If nothing arrives
+    within ``ping_timeout`` seconds of that ping, the connection is closed and ``recv()``
+    raises ``TimeoutError``. Set ``ping_interval`` to ``None`` to wait indefinitely.
+    """
+
+    def __init__(
+        self,
+        timeout: float = 30,
+        ping_interval: float | None = PING_INTERVAL,
+        ping_timeout: float = PING_TIMEOUT,
+    ) -> None:
         self.timeout = timeout
+        self.ping_interval = ping_interval
+        self.ping_timeout = ping_timeout
         self._sock: socket.socket | None = None
+        self._pending = b""
         self._lock = threading.Lock()
 
     def connect(self, url: str, headers: dict[str, str] | None = None) -> None:
@@ -77,7 +108,11 @@ class WebSocketClient:
         sock.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
         buf = b""
         while b"\r\n\r\n" not in buf:
-            chunk = sock.recv(4096)
+            try:
+                chunk = sock.recv(4096)
+            except OSError:
+                sock.close()
+                raise
             if not chunk:
                 sock.close()
                 raise ConnectionError("websocket handshake closed")
@@ -94,7 +129,7 @@ class WebSocketClient:
         if accept != _accept_key(key):
             sock.close()
             raise ConnectionError("websocket accept mismatch")
-        sock.settimeout(self.timeout)
+        sock.settimeout(self.ping_interval or None)
         self._sock = sock
         if _rest:
             self._pending = _rest
@@ -123,20 +158,15 @@ class WebSocketClient:
 
     def close(self) -> None:
         sock = self._sock
-        self._sock = None
         if not sock:
             return
         try:
-            self._sock = sock
             self._send_frame(0x8, b"")
         except OSError:
             pass
         finally:
             self._sock = None
-            try:
-                sock.close()
-            except OSError:
-                pass
+            _close_socket(sock)
 
     def _send_frame(self, opcode: int, payload: bytes) -> None:
         sock = self._sock
@@ -164,12 +194,38 @@ class WebSocketClient:
             raise ConnectionError("websocket is closed")
         buf = self._pending
         while len(buf) < n:
-            chunk = sock.recv(max(4096, n - len(buf)))
+            chunk = self._recv_some(sock, max(4096, n - len(buf)))
             if not chunk:
                 raise ConnectionError("websocket closed")
             buf += chunk
         data, self._pending = buf[:n], buf[n:]
         return data
+
+    def _recv_some(self, sock: socket.socket, size: int) -> bytes:
+        if not self.ping_interval:
+            return sock.recv(size)
+        chunk = self._recv_within(sock, size, self.ping_interval)
+        if chunk is not None:
+            return chunk
+        self._send_frame(0x9, b"")
+        # Any data after the ping, including the pong, shows the peer is alive.
+        chunk = self._recv_within(sock, size, self.ping_timeout)
+        if chunk is not None:
+            return chunk
+        if self._sock is sock:
+            self._sock = None
+        _close_socket(sock)
+        raise TimeoutError("websocket ping timed out")
+
+    def _recv_within(self, sock: socket.socket, size: int, wait: float) -> bytes | None:
+        # Waiting inside recv() lets close() interrupt the reader from another thread.
+        sock.settimeout(wait)
+        try:
+            return sock.recv(size)
+        except TimeoutError:
+            if self._sock is not sock:
+                raise ConnectionError("websocket is closed") from None
+            return None
 
     def _recv_frame(self) -> tuple[int, bytes]:
         hdr = self._read_exact(2)
@@ -188,10 +244,19 @@ class WebSocketClient:
 
 
 class RealtimeWs:
-    def __init__(self, url: str, token: str | None = None, timeout: float = 30) -> None:
+    def __init__(
+        self,
+        url: str,
+        token: str | None = None,
+        timeout: float = 30,
+        ping_interval: float | None = PING_INTERVAL,
+        ping_timeout: float = PING_TIMEOUT,
+    ) -> None:
         self.url = url
         self.token = token
         self.timeout = timeout
+        self.ping_interval = ping_interval
+        self.ping_timeout = ping_timeout
         self.client_id = ""
         self._handlers: dict[str, list[Callable[[Any], None]]] = {}
         self._pending: list[str] = []
@@ -235,7 +300,7 @@ class RealtimeWs:
             return
         self._stop.clear()
         self._open.clear()
-        ws = WebSocketClient(timeout=self.timeout)
+        ws = WebSocketClient(timeout=self.timeout, ping_interval=self.ping_interval, ping_timeout=self.ping_timeout)
         headers = {}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
