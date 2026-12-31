@@ -8,12 +8,15 @@ import socket
 import ssl
 import struct
 import threading
+import time
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 PING_INTERVAL = 20.0
 PING_TIMEOUT = 20.0
+RECONNECT_DELAY = 0.5
+RECONNECT_MAX_DELAY = 8.0
 
 
 def ws_url(base_url: str, token: str | None = None) -> str:
@@ -46,6 +49,13 @@ def decode_ws(raw: Any) -> Any:
 def _accept_key(key: str) -> str:
     digest = hashlib.sha1((key + WS_GUID).encode()).digest()
     return base64.b64encode(digest).decode()
+
+
+def _close_details(payload: bytes) -> tuple[int | None, str]:
+    if len(payload) < 2:
+        return None, ""
+    code = struct.unpack("!H", payload[:2])[0]
+    return code, payload[2:].decode("utf-8", errors="replace")
 
 
 def _close_socket(sock: socket.socket) -> None:
@@ -82,6 +92,8 @@ class WebSocketClient:
         self._sock: socket.socket | None = None
         self._pending = b""
         self._lock = threading.Lock()
+        self.close_code: int | None = None
+        self.close_reason = ""
 
     def connect(self, url: str, headers: dict[str, str] | None = None) -> None:
         parsed = urlparse(url)
@@ -143,6 +155,7 @@ class WebSocketClient:
         while True:
             opcode, payload = self._recv_frame()
             if opcode == 0x8:
+                self.close_code, self.close_reason = _close_details(payload)
                 try:
                     self._send_frame(0x8, payload)
                 except OSError:
@@ -251,12 +264,16 @@ class RealtimeWs:
         timeout: float = 30,
         ping_interval: float | None = PING_INTERVAL,
         ping_timeout: float = PING_TIMEOUT,
+        reconnect_delay: float = RECONNECT_DELAY,
+        reconnect_max_delay: float = RECONNECT_MAX_DELAY,
     ) -> None:
         self.url = url
         self.token = token
         self.timeout = timeout
         self.ping_interval = ping_interval
         self.ping_timeout = ping_timeout
+        self.reconnect_delay = reconnect_delay
+        self.reconnect_max_delay = reconnect_max_delay
         self.client_id = ""
         self._handlers: dict[str, list[Callable[[Any], None]]] = {}
         self._pending: list[str] = []
@@ -264,6 +281,8 @@ class RealtimeWs:
         self._thread: threading.Thread | None = None
         self._open = threading.Event()
         self._stop = threading.Event()
+        self._wake = threading.Event()
+        self._lock = threading.Lock()
 
     def subscribe(self, topic: str, cb: Callable[[Any], None]) -> Callable[[], None]:
         self._handlers.setdefault(topic, []).append(cb)
@@ -296,34 +315,31 @@ class RealtimeWs:
         self._send({"type": "channel.delete", "topic": topic})
 
     def ensure(self) -> None:
-        if self._ws:
-            return
-        self._stop.clear()
-        self._open.clear()
-        ws = WebSocketClient(timeout=self.timeout, ping_interval=self.ping_interval, ping_timeout=self.ping_timeout)
-        headers = {}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        ws.connect(self.url, headers)
-        self._ws = ws
-        self._open.set()
-        self._thread = threading.Thread(target=self._loop, daemon=True)
-        self._thread.start()
-        for raw in self._pending:
-            ws.send(raw)
-        self._pending = []
-        self.sync_topics()
+        with self._lock:
+            if self._thread and self._thread.is_alive():
+                if self._ws is None:
+                    self._wake.set()
+                return
+            self._stop.clear()
+            self._open.clear()
+            self._connect()
+            self._thread = threading.Thread(target=self._loop, daemon=True)
+            self._thread.start()
 
     def close(self) -> None:
         self._stop.set()
-        if self._ws:
-            self._ws.close()
-        self._ws = None
-        self.client_id = ""
-        self._pending = []
-        if self._thread:
-            self._thread.join(timeout=1)
-            self._thread = None
+        self._wake.set()
+        with self._lock:
+            ws = self._ws
+            self._ws = None
+            self.client_id = ""
+            self._pending = []
+        if ws:
+            ws.close()
+        thread = self._thread
+        if thread and thread is not threading.current_thread():
+            thread.join(timeout=self.timeout + 1)
+        self._thread = None
 
     def sync_topics(self) -> None:
         if not self._ws:
@@ -331,25 +347,87 @@ class RealtimeWs:
         topics = [t for t in self._handlers if t != "*"]
         self._send({"type": "subscribe", "topics": topics, "token": self.token or None})
 
+    def _connect(self) -> None:
+        ws = WebSocketClient(timeout=self.timeout, ping_interval=self.ping_interval, ping_timeout=self.ping_timeout)
+        headers = {}
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        ws.connect(self.url, headers)
+        self._ws = ws
+        self._open.set()
+        pending, self._pending = self._pending, []
+        for raw in pending:
+            ws.send(raw)
+        self.sync_topics()
+
     def _send(self, message: dict[str, Any]) -> None:
         raw = encode_ws({k: v for k, v in message.items() if v is not None})
-        if self._ws:
-            self._ws.send(raw)
+        ws = self._ws
+        if ws:
+            ws.send(raw)
         else:
             self._pending.append(raw)
 
     def _loop(self) -> None:
-        ws = self._ws
-        if not ws:
-            return
+        delay = self.reconnect_delay
         while not self._stop.is_set():
+            ws = self._ws
+            if not ws:
+                return
+            code = None
+            reason = "connection closed"
             try:
-                raw = ws.recv()
-            except Exception:
-                break
-            if raw is None:
-                break
-            self._on_message(decode_ws(raw))
+                while not self._stop.is_set():
+                    raw = ws.recv()
+                    if raw is None:
+                        code = ws.close_code
+                        reason = ws.close_reason or reason
+                        break
+                    delay = self.reconnect_delay
+                    self._on_message(decode_ws(raw))
+            except Exception as err:
+                reason = str(err) or reason
+            self._drop(ws)
+            if self._stop.is_set():
+                return
+            self._notify_disconnect(code, reason)
+            while not self._stop.is_set():
+                if self._wait_reconnect(delay):
+                    return
+                try:
+                    with self._lock:
+                        if self._stop.is_set():
+                            return
+                        self._connect()
+                    break
+                except Exception:
+                    delay = min(delay * 2, self.reconnect_max_delay)
+
+    def _wait_reconnect(self, delay: float) -> bool:
+        deadline = time.monotonic() + delay
+        while True:
+            if self._stop.is_set():
+                return True
+            if self._wake.is_set():
+                self._wake.clear()
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._stop.wait(min(0.05, remaining))
+
+    def _drop(self, ws: WebSocketClient) -> None:
+        with self._lock:
+            if self._ws is ws:
+                self._ws = None
+                self.client_id = ""
+        ws.close()
+
+    def _notify_disconnect(self, code: int | None, reason: str) -> None:
+        event: dict[str, Any] = {"type": "disconnect", "reason": reason}
+        if code is not None:
+            event["code"] = code
+        self._on_message(event)
 
     def _on_message(self, data: Any) -> None:
         rec = data if isinstance(data, dict) else {}

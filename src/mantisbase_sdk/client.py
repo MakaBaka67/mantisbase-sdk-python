@@ -12,7 +12,7 @@ from urllib.request import Request, urlopen
 from .auth_store import AuthStore, token_expires_soon
 from .errors import ClientResponseError
 from .sse import take_sse_frames
-from .ws import RealtimeWs, ws_url
+from .ws import RECONNECT_DELAY, RECONNECT_MAX_DELAY, RealtimeWs, ws_url
 
 
 def _encode_multipart(fields: dict[str, Any], files: dict[str, tuple[str, bytes, str]]) -> tuple[bytes, str]:
@@ -47,6 +47,9 @@ class MantisBase:
         self._sse_connected = threading.Event()
         self._sse_client_id = ""
         self._sse_resp = None
+        self._sse_reconnect_delay = RECONNECT_DELAY
+        self._sse_reconnect_max_delay = RECONNECT_MAX_DELAY
+        self._sse_wake = threading.Event()
         self._ws: RealtimeWs | None = None
         self.admins = AdminService(self)
         self.schemas = SchemaService(self)
@@ -154,8 +157,11 @@ class MantisBase:
 
     def _ensure_sse(self) -> None:
         if self._sse_thread and self._sse_thread.is_alive():
+            if self._sse_resp is None:
+                self._sse_wake.set()
             return
         self._sse_stop.clear()
+        self._sse_wake.clear()
         self._sse_connected.clear()
         self._sse_client_id = ""
         self._sse_thread = threading.Thread(target=self._sse_loop, daemon=True)
@@ -163,6 +169,65 @@ class MantisBase:
         self._sse_connected.wait(timeout=self.timeout)
 
     def _sse_loop(self) -> None:
+        delay = self._sse_reconnect_delay
+        opened = False
+        while not self._sse_stop.is_set():
+            reason = "sse connection closed"
+            try:
+                resp = self._open_sse()
+            except Exception as err:
+                reason = str(err) or reason
+                if not opened:
+                    self._on_sse("error", {"message": reason})
+                    self._sse_connected.set()
+                else:
+                    self._notify_sse_disconnect(reason)
+                if self._wait_sse_reconnect(delay):
+                    return
+                delay = min(delay * 2, self._sse_reconnect_max_delay)
+                continue
+            opened = True
+            delay = self._sse_reconnect_delay
+            self._sse_resp = resp
+            buf = ""
+            try:
+                while not self._sse_stop.is_set():
+                    line = resp.readline()
+                    if not line:
+                        break
+                    buf += line.decode("utf-8", errors="replace")
+                    frames, buf = take_sse_frames(buf)
+                    for event, data in frames:
+                        self._on_sse(event, data)
+            except Exception as err:
+                reason = str(err) or reason
+            finally:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                self._sse_resp = None
+                self._sse_client_id = ""
+            if self._sse_stop.is_set():
+                return
+            self._notify_sse_disconnect(reason)
+            if self._wait_sse_reconnect(delay):
+                return
+
+    def _wait_sse_reconnect(self, delay: float) -> bool:
+        deadline = time.monotonic() + delay
+        while True:
+            if self._sse_stop.is_set():
+                return True
+            if self._sse_wake.is_set():
+                self._sse_wake.clear()
+                return False
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            self._sse_stop.wait(min(0.05, remaining))
+
+    def _open_sse(self):
         topics = [t for t in self._sse_handlers if t != "*"]
         query: dict[str, str] = {}
         if topics:
@@ -175,32 +240,10 @@ class MantisBase:
         headers = {}
         if self.auth_store.token:
             headers["Authorization"] = f"Bearer {self.auth_store.token}"
-        req = Request(url, headers=headers)
-        try:
-            resp = urlopen(req, timeout=None)
-        except Exception as err:
-            self._on_sse("error", {"message": str(err)})
-            self._sse_connected.set()
-            return
-        self._sse_resp = resp
-        buf = ""
-        try:
-            while not self._sse_stop.is_set():
-                line = resp.readline()
-                if not line:
-                    break
-                buf += line.decode("utf-8", errors="replace")
-                frames, buf = take_sse_frames(buf)
-                for event, data in frames:
-                    self._on_sse(event, data)
-        except Exception:
-            pass
-        finally:
-            try:
-                resp.close()
-            except Exception:
-                pass
-            self._sse_resp = None
+        return urlopen(Request(url, headers=headers), timeout=None)
+
+    def _notify_sse_disconnect(self, reason: str) -> None:
+        self._on_sse("disconnect", {"type": "disconnect", "reason": reason})
 
     def _on_sse(self, event: str, data: Any) -> None:
         payload = data if isinstance(data, dict) else {"data": data}
@@ -256,6 +299,7 @@ class MantisBase:
 
     def close_realtime(self) -> None:
         self._sse_stop.set()
+        self._sse_wake.set()
         if self._sse_resp is not None:
             try:
                 self._sse_resp.close()
