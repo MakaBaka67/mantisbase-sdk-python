@@ -1,3 +1,6 @@
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
+from unittest import mock
 import os
 import time
 import unittest
@@ -98,6 +101,24 @@ class LiveTests(unittest.TestCase):
         anon = MantisBase(self.base, auth_store=AuthStore())
         with self.assertRaises(ClientResponseError):
             anon.schemas.list()
+
+    def test_concurrent_requests_share_one_refresh(self):
+        mb = MantisBase(self.base, auth_store=AuthStore())
+        mb.admins.auth_with_password(self.harness.admin_email, self.harness.admin_password)
+        expiring = mb.auth_store.token
+        barrier = Barrier(5, timeout=5)
+
+        def call(_i):
+            barrier.wait()
+            return mb.schemas.list()
+
+        # Treat only the first token as expiring, so the refreshed one counts as fresh.
+        with mock.patch("mantisbase_sdk.client.token_expires_soon", lambda t: t == expiring):
+            with mock.patch.object(mb, "_refresh", wraps=mb._refresh) as refresh:
+                with ThreadPoolExecutor(5) as pool:
+                    list(pool.map(call, range(5)))
+        self.assertEqual(refresh.call_count, 1)
+        self.assertNotEqual(mb.auth_store.token, expiring)
 
     def test_scripting_routes_middleware_hooks(self):
         self._ensure_posts()
