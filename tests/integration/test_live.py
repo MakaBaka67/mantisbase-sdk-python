@@ -252,7 +252,8 @@ class LiveTests(unittest.TestCase):
         self.mb.realtime.create_channel({"name": room, "publish": "auth", "subscribe": "public"})
         self.addCleanup(self.mb.close_realtime)
         # The server drops the channel once its owner's last session closes.
-        self.addCleanup(self.mb.realtime.delete_channel, room)
+        cleanup = [room]
+        self.addCleanup(lambda: cleanup and self.mb.realtime.delete_channel(room))
         row = str(self.mb.entity("posts").create({"title": "seed", "status": "draft"})["id"])
         row_topic, channel = f"posts:{row}", f"ch:{room}"
         topics = ["*", "posts", row_topic, "others", channel]
@@ -296,7 +297,13 @@ class LiveTests(unittest.TestCase):
         actual = {t: (count(t, **insert), count(t, **update), count(t, **message)) for t in topics}
         self.assertEqual(actual, expected)
         # Only the first subscriber is sure to be registered when the connected event arrives.
-        self.assertEqual(sum("client_id" in e for e in seen["*"]), 1)
+        self.assertEqual(count("*", type="connected"), 1)
+        self.assertEqual(count("*", type="change", **insert), 1)
+        self.assertEqual(count(channel, type="channel.message"), 1)
+
+        self.mb.realtime.delete_channel(room)
+        cleanup.clear()
+        wait_for(lambda: count(channel, type="channel.closed", reason="deleted") == 1)
 
     def test_sse_delivers_each_event_once(self):
         self._assert_exact_delivery("sse")

@@ -53,6 +53,24 @@ SSE and WebSocket subscriptions deliver each event once per callback.
 
 If the same callback is registered on several matching topics, it is still called once per event.
 
+Every event is a dict with a `type` field. SSE and WebSocket use the same names, so one callback can handle both.
+
+| `type` | Transport | Other fields |
+| --- | --- | --- |
+| `connected` | Both | `client_id`, `topics`. SSE adds `timestamp`, and `denied` when a topic was refused. |
+| `subscribed` | WebSocket | `topics`, `denied` |
+| `change` | Both | `topic`, `action` (`insert`, `update`, `delete`), `entity`, `row_id`, `timestamp`, `data` (`None` on delete) |
+| `channel.message` | Both | `topic`, `timestamp`, `data` |
+| `channel.closed` | Both | `topic`, `reason` (`deleted`, `owner_disconnected`) |
+| `channel.created` | WebSocket | `name`, `topic`, `publish`, `subscribe` |
+| `channel.published` | WebSocket | `topic`, `delivered` |
+| `channel.deleted` | WebSocket | `name`, `topic` |
+| `ping` | SSE | None. Sent about every 30 seconds. |
+| `error` | Both | `message`, for example `token_expired`. SSE also keeps `reason` when the server sends one. |
+| `disconnect` | Both | `reason`, plus `code` when the WebSocket server sent one. The client then reconnects. |
+
+`realtime.subscribe_sse()` is lower level and passes the raw SSE event name and payload unchanged.
+
 ## Docs
 
 ```bash

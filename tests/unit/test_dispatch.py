@@ -13,7 +13,7 @@ def _change(topic, row_id="1"):
 class DispatchTests(unittest.TestCase):
     def _transports(self):
         mb = MantisBase("http://127.0.0.1:1", auth_store=AuthStore())
-        yield "sse", mb._sse_handlers, lambda event: mb._on_sse("change", event)
+        yield "sse", mb._sse_handlers, lambda event: mb._on_sse(event.get("type", "change"), event)
         rt = RealtimeWs("ws://127.0.0.1:1/api/v1/realtime/ws")
         yield "ws", rt._handlers, rt._on_message
 
