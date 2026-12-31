@@ -43,6 +43,14 @@ print(mb.send("GET", "/api/v1/custom/health", raw=True))
 
 HTTP uses the standard library (`urllib.request` and a small RFC 6455 client). There is no async client in this release. Tokens that expire within 30 seconds refresh automatically.
 
+## Uploading files with records
+
+When `create()` or `update()` is given `files`, the record is sent as multipart form data:
+
+- Booleans, dicts, and lists are JSON-encoded, so `True` is sent as `true` and `{"a": True}` as `{"a": true}`.
+- `None` is sent as an empty value. The server stores it as null, or as an empty list for a multi-file field. On update this clears the field, so leave a field out to keep its current value.
+- Strings are sent unchanged. To store a plain string in a `json` field, pass `json.dumps(value)`. The server trims surrounding whitespace and treats an empty string as null.
+
 ## Realtime events
 
 SSE and WebSocket subscriptions deliver each event once per callback.

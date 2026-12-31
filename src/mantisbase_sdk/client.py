@@ -17,13 +17,22 @@ from .sse import take_sse_frames
 from .ws import RECONNECT_DELAY, RECONNECT_MAX_DELAY, RealtimeWs, ws_url
 
 
+def _form_value(value: Any) -> str:
+    # The server reads an empty form value as null for every field type.
+    if value is None:
+        return ""
+    if isinstance(value, (bool, dict, list, tuple)):
+        return json.dumps(value)
+    return str(value)
+
+
 def _encode_multipart(fields: dict[str, Any], files: dict[str, tuple[str, bytes, str]]) -> tuple[bytes, str]:
     boundary = uuid.uuid4().hex
     chunks: list[bytes] = []
     for name, value in fields.items():
         chunks.append(f"--{boundary}\r\n".encode())
         chunks.append(f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode())
-        chunks.append(str(value).encode())
+        chunks.append(_form_value(value).encode())
         chunks.append(b"\r\n")
     for name, (filename, content, content_type) in files.items():
         chunks.append(f"--{boundary}\r\n".encode())
@@ -588,11 +597,21 @@ class EntityService:
         return self.client.send("GET", f"/entities/{self.name}/{id}", query={"fields": fields, "expand": expand})
 
     def create(self, body: dict[str, Any], files: dict[str, tuple[str, bytes, str]] | None = None):
+        """Create a record. Passing ``files`` sends the request as multipart form data.
+
+        In that case booleans, dicts, and lists in ``body`` are JSON-encoded, and ``None`` is
+        sent as an empty value, which the server stores as null. Strings are sent unchanged,
+        so a string meant for a ``json`` field must already be JSON-encoded.
+        """
         if files:
             return self.client.send("POST", f"/entities/{self.name}", form=body, files=files)
         return self.client.send("POST", f"/entities/{self.name}", body=body)
 
     def update(self, id: str, body: dict[str, Any], files: dict[str, tuple[str, bytes, str]] | None = None):
+        """Update a record. With ``files``, ``body`` is encoded as in ``create``.
+
+        ``None`` clears the field on the server. Leave a field out to keep its current value.
+        """
         if files:
             return self.client.send("PATCH", f"/entities/{self.name}/{id}", form=body, files=files)
         return self.client.send("PATCH", f"/entities/{self.name}/{id}", body=body)

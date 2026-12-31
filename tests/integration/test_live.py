@@ -187,6 +187,39 @@ class LiveTests(unittest.TestCase):
         else:
             self.assertIn("hello-file", str(body))
 
+    def test_multipart_field_types(self):
+        types = {"title": "string", "count": "int", "ratio": "double", "active": "bool",
+                 "due": "date", "meta": "json", "tags": "json"}
+        fields = [{"name": name, "type": kind} for name, kind in types.items()]
+        fields += [{"name": "attachment", "type": "file"}, {"name": "extra", "type": "file"}]
+        self.mb.schemas.create({"name": "typed", "type": "base", "fields": fields, "rules": PUBLIC_RULES})
+        typed = self.mb.entity("typed")
+        upload = ("a.txt", b"hello", "text/plain")
+        files = {"attachment": upload}
+
+        def stored(record, expected):
+            got = typed.get_one(str(record["id"]))
+            self.assertTrue(got["attachment"])
+            return {key: got[key] for key in expected}
+
+        first = {"title": "one", "count": 3, "ratio": 1.5, "active": True,
+                 "due": "2026-01-02T03:04:05Z", "meta": {"a": [1, None]}, "tags": ["x", "y"]}
+        second = {"title": "two", "count": 0, "ratio": 0.25, "active": False,
+                  "due": "2027-02-03T04:05:06Z", "meta": {"b": False}, "tags": []}
+        empty = dict.fromkeys(types)
+
+        created = typed.create(first, files={**files, "extra": upload})
+        self.assertEqual(stored(created, first), {**first, "due": "2026-01-02 03:04:05"})
+        rid = str(created["id"])
+
+        updated = typed.update(rid, second, files=files)
+        self.assertEqual(stored(updated, second), {**second, "due": "2027-02-03 04:05:06"})
+        self.assertEqual(updated["extra"], created["extra"])
+
+        cleared = {**empty, "extra": None}
+        self.assertEqual(stored(typed.update(rid, cleared, files=files), cleared), cleared)
+        self.assertEqual(stored(typed.create(empty, files=files), empty), empty)
+
     def test_sse_insert_and_update(self):
         self._ensure_posts()
         events = []
