@@ -467,6 +467,58 @@ class RealtimeReconnectTests(unittest.TestCase):
         self.assertGreaterEqual(SseReconnectHandler.connections, 2)
 
 
+class HeldSseHandler(SseHandler):
+    """Sends the connected event and then holds the stream open in silence."""
+
+    def do_GET(self):
+        chunked = self.server.chunked
+        if chunked:
+            self.protocol_version = "HTTP/1.1"
+            self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        if chunked:
+            self.send_header("Transfer-Encoding", "chunked")
+        self.end_headers()
+        body = f"event: connected\ndata: {json.dumps({'client_id': 'rt_sse_1'})}\n\n".encode()
+        if chunked:
+            body = f"{len(body):x}\r\n".encode() + body + b"\r\n"
+        self.wfile.write(body)
+        self.wfile.flush()
+        self.connection.settimeout(10)
+        try:
+            if self.connection.recv(1) == b"":
+                self.server.client_left.set()
+        except OSError:
+            pass
+
+
+class SseCloseTests(unittest.TestCase):
+    def test_close_realtime_interrupts_idle_stream(self):
+        for chunked in (False, True):
+            with self.subTest(chunked=chunked):
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0), HeldSseHandler)
+                httpd.chunked = chunked
+                httpd.client_left = Event()
+                Thread(target=httpd.serve_forever, daemon=True).start()
+                self.addCleanup(httpd.server_close)
+                self.addCleanup(httpd.shutdown)
+                host, port = httpd.server_address
+                mb = MantisBase(f"http://{host}:{port}", auth_store=AuthStore(), timeout=5)
+                seen = []
+                mb.subscribe("posts", seen.append)
+                self.assertEqual(mb._sse_client_id, "rt_sse_1")
+                reader = mb._sse_thread
+                time.sleep(0.1)
+
+                start = time.monotonic()
+                mb.close_realtime()
+                self.assertLess(time.monotonic() - start, 2)
+                self.assertFalse(reader.is_alive())
+                self.assertTrue(httpd.client_left.wait(2))
+                self.assertFalse(any(e.get("type") == "disconnect" for e in seen))
+
+
 class RealtimeUnitTests(unittest.TestCase):
     def test_sse_frames(self):
         frames, rest = take_sse_frames('event: connected\ndata: {"client_id":"rt_1"}\n\nevent: ping\ndata: {"t":1}\n\nleftover')

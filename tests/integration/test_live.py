@@ -177,7 +177,11 @@ class LiveTests(unittest.TestCase):
         while time.time() < deadline and not any(isinstance(e, dict) and e.get("action") in {"insert", "update"} for e in events):
             time.sleep(0.1)
         self.assertTrue(any(isinstance(e, dict) and e.get("action") in {"insert", "update"} for e in events))
+        reader = self.mb._sse_thread
+        start = time.monotonic()
         self.mb.close_realtime()
+        self.assertLess(time.monotonic() - start, 2)
+        self.assertFalse(reader.is_alive())
 
     def test_websocket_subscribe_and_change(self):
         self._ensure_posts()
